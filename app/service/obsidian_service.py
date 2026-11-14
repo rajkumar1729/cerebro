@@ -42,6 +42,9 @@ class ObsidianService:
         self.vault_root = Path(AppSettings().watchdog.vault_path).expanduser().resolve()
         self._file_locks: dict[str, threading.RLock] = {}
         self._file_locks_guard = threading.Lock()
+        self._worker_stop = threading.Event()
+        self._worker_wakeup = threading.Event()
+        self._worker_thread: threading.Thread | None = None
 
         if ollama_embedder is not None:
             self.ollama_embedder = ollama_embedder
@@ -58,20 +61,76 @@ class ObsidianService:
 
     def _canonical_path(self, note_path: Path | str) -> str:
         """Return a stable vault-relative POSIX path for database identity."""
-        path = Path(note_path).expanduser().resolve()
+        path = self._resolve_path(note_path)
         try:
             relative = path.relative_to(self.vault_root)
         except ValueError as exc:
             raise ValueError(f"Note is outside the configured vault: {path}") from exc
         return relative.as_posix()
 
+    def _resolve_path(self, note_path: Path | str) -> Path:
+        path = Path(note_path).expanduser()
+        if not path.is_absolute():
+            path = self.vault_root / path
+        return path.resolve()
+
     def _lock_for(self, canonical_path: str) -> threading.RLock:
         with self._file_locks_guard:
             return self._file_locks.setdefault(canonical_path, threading.RLock())
 
+    def start_ingestion_worker(self) -> None:
+        """Start the durable retry worker and recover abandoned leases."""
+        if self._worker_thread and self._worker_thread.is_alive():
+            return
+        self.note_repo.recover_stale_ingestion_jobs()
+        self._worker_stop.clear()
+        self._worker_thread = threading.Thread(
+            target=self._ingestion_worker_loop,
+            name="ingestion-retry-worker",
+            daemon=True,
+        )
+        self._worker_thread.start()
+
+    def stop_ingestion_worker(self) -> None:
+        self._worker_stop.set()
+        self._worker_wakeup.set()
+        if self._worker_thread:
+            self._worker_thread.join(timeout=10)
+        self._worker_thread = None
+
+    def _enqueue_path(self, note_path: Path | str) -> int:
+        canonical_path = self._canonical_path(note_path)
+        job_id = self.note_repo.enqueue_ingestion_job(canonical_path)
+        self._worker_wakeup.set()
+        return job_id
+
+    def _ingestion_worker_loop(self) -> None:
+        while not self._worker_stop.is_set():
+            jobs = self.note_repo.claim_ingestion_jobs(limit=4)
+            if not jobs:
+                self._worker_wakeup.wait(timeout=2.0)
+                self._worker_wakeup.clear()
+                continue
+
+            for job in jobs:
+                if self._worker_stop.is_set():
+                    return
+                try:
+                    self._ingest_path(job["file_path"])
+                except FileNotFoundError:
+                    self.handle_note_deleted(job["file_path"])
+                    self.note_repo.mark_ingestion_job_deleted(job["file_path"])
+                except Exception as exc:
+                    delay = min(3600, 5 * (2 ** max(0, int(job["attempts"]))))
+                    logger.exception(
+                        "Ingestion job %s failed; retrying in %ss: %s",
+                        job["job_id"], delay, exc,
+                    )
+                    self.note_repo.fail_ingestion_job(job["job_id"], str(exc), delay)
+
     def _read_snapshot(self, note_path: Path | str) -> NoteSnapshot:
         """Read and parse one immutable file snapshot."""
-        path = Path(note_path).expanduser().resolve()
+        path = self._resolve_path(note_path)
         if not path.is_file():
             raise FileNotFoundError(f"Markdown note not found: {path}")
 
@@ -253,10 +312,12 @@ class ObsidianService:
         with lock:
             note = self._find_existing_note(snapshot)
             if note and note.source_hash == snapshot.source_hash and note.status == "active":
+                self.note_repo.complete_ingestion_job(snapshot.canonical_path, snapshot.source_hash)
                 logger.debug("Skipping unchanged note %s", snapshot.canonical_path)
                 return False
             note_model, sections, deleted_ids = self._build_section_models(snapshot, note)
             note_id = self.note_repo.sync_note(note_model, sections, deleted_ids)
+            self.note_repo.complete_ingestion_job(snapshot.canonical_path, snapshot.source_hash)
             logger.info("Indexed %s as note %s with %s section(s)", snapshot.canonical_path, note_id, len(sections))
             return True
 
@@ -280,6 +341,10 @@ class ObsidianService:
                 if self._ingest_path(path):
                     indexed += 1
             except Exception:
+                try:
+                    self._enqueue_path(path)
+                except Exception:
+                    logger.exception("Could not enqueue failed vault file %s", path)
                 failed += 1
                 logger.exception("Could not index vault file %s", path)
 
@@ -295,10 +360,10 @@ class ObsidianService:
         return indexed
 
     def handle_note_created(self, note_path: Path | str):
-        self._ingest_path(note_path)
+        self._enqueue_path(note_path)
 
     def handle_note_modified(self, note_path: Path | str):
-        self._ingest_path(note_path)
+        self._enqueue_path(note_path)
 
     def handle_note_moved(self, old_path: Path | str, new_path: Path | str):
         """Preserve note identity and review history across a move."""
@@ -312,7 +377,7 @@ class ObsidianService:
             if note is not None and note.id is not None:
                 self.note_repo.update_note_file_path(note.id, new_canonical)
                 logger.info("Moved note identity %s -> %s", old_canonical, new_canonical)
-            self._ingest_path(new_path)
+            self._enqueue_path(new_path)
 
     def _clean_metadata(self, metadata: dict | None, fallback_title: str) -> tuple[str, str, list[str]]:
         meta = metadata if isinstance(metadata, dict) else {}
@@ -346,7 +411,7 @@ class ObsidianService:
 
     def handle_note_deleted(self, note_path: Path | str):
         """Mark a note deleted without losing its review history."""
-        path = Path(note_path).expanduser().resolve()
+        path = self._resolve_path(note_path)
         canonical = self._canonical_path(path)
         with self._lock_for(canonical):
             note = self.note_repo.fetch_note_by_file_path(canonical)
@@ -355,3 +420,4 @@ class ObsidianService:
             if note and note.id is not None:
                 self.note_repo.mark_note_deleted(note.id)
                 logger.info("Marked note %s as deleted", canonical)
+            self.note_repo.mark_ingestion_job_deleted(canonical)

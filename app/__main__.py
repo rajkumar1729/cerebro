@@ -31,12 +31,16 @@ elif len(sys.argv) > 1 and sys.argv[1] == "watch":
             on_deleted_callback=service.handle_note_deleted,
             on_moved_callback=service.handle_note_moved,
         )
-        observer.start()
+        service.start_ingestion_worker()
         try:
+            observer.start()
             while True:
                 time.sleep(1)
         except KeyboardInterrupt:
+            pass
+        finally:
             observer.stop()
+            service.stop_ingestion_worker()
 else:
     # Default: API mode (used by Docker container)
     logger = logging.getLogger("cerebro")

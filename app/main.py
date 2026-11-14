@@ -35,6 +35,7 @@ async def lifespan(app: FastAPI):
             on_deleted_callback=obsidian_service.handle_note_deleted,
             on_moved_callback=obsidian_service.handle_note_moved,
         )
+        obsidian_service.start_ingestion_worker()
         vault_observer.start()
         logger.info("Vault observer started successfully")
         try:
@@ -43,6 +44,8 @@ async def lifespan(app: FastAPI):
             logger.exception("Initial vault reconciliation failed: %s", e)
     except Exception as e:
         logger.exception("Failed to start required Vault observer: %s", e)
+        if 'obsidian_service' in locals():
+            obsidian_service.stop_ingestion_worker()
         repo.db.close()
         raise
 
@@ -55,6 +58,8 @@ async def lifespan(app: FastAPI):
             logger.info("Vault observer stopped successfully.")
         except Exception as e:
             logger.error(f"Error stopping Vault observer: {e}")
+    if 'obsidian_service' in locals():
+        obsidian_service.stop_ingestion_worker()
     repo.db.close()
 
 
