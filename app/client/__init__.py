@@ -2,6 +2,7 @@
 
 from .db import PostgreSQLClient, initialize_postgres_schema
 from .embedding import OllamaEmbeddingClient
+from .embedding import MLXEmbeddingClient
 
 try:
     from .mcp import ObsidianMCPClient
@@ -19,6 +20,7 @@ __all__ = [
     "initialize_postgres_schema",
     # embedding
     "OllamaEmbeddingClient",
+    "MLXEmbeddingClient",
     "ObsidianMCPClient",
     # telegram
     "TelegramBotClient",

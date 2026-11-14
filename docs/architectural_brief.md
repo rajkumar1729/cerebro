@@ -41,8 +41,8 @@ flowchart LR
 `docker-compose.yml` defines one long-running application service:
 
 - `cerebro`: builds the `cerebro:latest` image and runs one container. Its launcher starts the API, waits for `/health`, then starts Telegram polling. Both processes share the container environment. The service mounts `${OBSIDIAN_VAULT_PATH}` at `/vault` read-only, exposes port 8000, and reports API health through `/health`.
-- PostgreSQL is intentionally external to this Compose project. The container uses `host.docker.internal:5432` by default. Compose adds the host-gateway mapping for Linux; on other Docker environments `host.docker.internal` is generally provided by Docker Desktop. The host PostgreSQL listener and firewall must allow connections from Docker.
-- Ollama is also external by default at `http://host.docker.internal:11434`. Gemini is an optional hosted LLM provider and uses `GEMINI_API_KEY`.
+- `postgres`: runs `postgres:16-alpine` with a named `postgres_data` volume. Cerebro depends on the PostgreSQL health check and connects to it at `postgres:5432`. The database is not published to the host by default.
+- Ollama remains external by default at `http://host.docker.internal:11434`. Compose adds the host-gateway mapping for Linux; on other Docker environments `host.docker.internal` is generally provided by Docker Desktop. Gemini is an optional hosted LLM provider and uses `GEMINI_API_KEY`.
 
 Configuration is loaded from environment variables / `.env`; `.env.example` documents expected values. Key settings include `OBSIDIAN_VAULT_PATH`, PostgreSQL host/port/user/password/database and pool sizes, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USERS`, `TELEGRAM_REMINDER_TIME`, `LLM_PROVIDER`, Ollama endpoint/model names, and `GEMINI_API_KEY`. The API needs the vault mount; Telegram does not.
 

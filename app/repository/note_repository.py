@@ -21,7 +21,8 @@ DEFAULT_SCHEMA_MIGRATIONS = [
         tags             TEXT[] NOT NULL DEFAULT '{}',
         created_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        status           TEXT NOT NULL DEFAULT 'active'
+        status           TEXT NOT NULL DEFAULT 'active',
+        source_hash      TEXT
     );
 
     -- 2. Subtopics Table (Section-level spaced repetition)
@@ -58,6 +59,7 @@ DEFAULT_SCHEMA_MIGRATIONS = [
     ALTER TABLE notes ALTER COLUMN tags SET DEFAULT '{}';
     UPDATE notes SET tags='{}' WHERE tags IS NULL;
     ALTER TABLE notes ALTER COLUMN tags SET NOT NULL;
+    ALTER TABLE notes ADD COLUMN IF NOT EXISTS source_hash TEXT;
     ALTER TABLE note_sections ALTER COLUMN embedding SET DEFAULT '{}';
     UPDATE note_sections SET embedding='{}' WHERE embedding IS NULL;
     ALTER TABLE note_sections ALTER COLUMN embedding SET NOT NULL;
@@ -124,20 +126,100 @@ class NoteRepository:
             "created_at": note.created_at,
             "updated_at": note.updated_at,
             "status": note.status,
+            "source_hash": note.source_hash,
         }
         if note.id is not None:
             values["note_id"] = note.id
         with self.db.transaction() as cursor:
             cursor.execute(
-                """INSERT INTO notes (file_path,title,topic,tags,created_at,updated_at,status)
-                VALUES (%s,%s,%s,%s,%s,%s,%s)
+                """INSERT INTO notes (file_path,title,topic,tags,created_at,updated_at,status,source_hash)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT (file_path) DO UPDATE SET title=EXCLUDED.title, topic=EXCLUDED.topic,
-                tags=EXCLUDED.tags, updated_at=EXCLUDED.updated_at
+                tags=EXCLUDED.tags, updated_at=EXCLUDED.updated_at, source_hash=EXCLUDED.source_hash
                 RETURNING note_id""",
-                (note.file_path, note.title, note.topic, note.tags, note.created_at, note.updated_at, note.status),
+                (note.file_path, note.title, note.topic, note.tags, note.created_at, note.updated_at,
+                 note.status, note.source_hash),
             )
             row = cursor.fetchone()
             return row["note_id"] if row else None
+
+    def update_note_file_path(self, note_id: int, file_path: str) -> None:
+        """Change a note's canonical path without changing its identity or history."""
+        self.db.update(
+            "notes",
+            {"file_path": file_path, "updated_at": datetime.now()},
+            "note_id = %s",
+            (note_id,),
+        )
+
+    def sync_note(
+        self,
+        note: Note,
+        sections: list[NoteSection],
+        deleted_section_ids: list[int] | None = None,
+    ) -> int:
+        """Atomically upsert a note and all section changes for one file."""
+        deleted_section_ids = deleted_section_ids or []
+        now = datetime.now()
+        with self.db.transaction() as cursor:
+            cursor.execute(
+                """INSERT INTO notes
+                (file_path,title,topic,tags,created_at,updated_at,status,source_hash)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (file_path) DO UPDATE SET
+                    title=EXCLUDED.title, topic=EXCLUDED.topic, tags=EXCLUDED.tags,
+                    updated_at=EXCLUDED.updated_at, status=EXCLUDED.status,
+                    source_hash=EXCLUDED.source_hash
+                RETURNING note_id""",
+                (note.file_path, note.title, note.topic, note.tags,
+                 note.created_at, now, note.status, note.source_hash),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise RuntimeError(f"Could not upsert note {note.file_path}")
+            note_id = int(row["note_id"])
+
+            for section_id in deleted_section_ids:
+                cursor.execute(
+                    "DELETE FROM note_sections WHERE section_id=%s AND note_id=%s",
+                    (section_id, note_id),
+                )
+
+            for section in sections:
+                cursor.execute(
+                    """INSERT INTO note_sections
+                    (note_id,heading,content,review_stage,mastery_score,next_review_date,
+                     last_reviewed_at,review_count,embedding,embedding_model,
+                     embedding_dimensions,created_at,updated_at)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (note_id,heading) DO UPDATE SET
+                        content=EXCLUDED.content,
+                        review_stage=EXCLUDED.review_stage,
+                        mastery_score=EXCLUDED.mastery_score,
+                        next_review_date=EXCLUDED.next_review_date,
+                        last_reviewed_at=EXCLUDED.last_reviewed_at,
+                        review_count=EXCLUDED.review_count,
+                        embedding=EXCLUDED.embedding,
+                        embedding_model=EXCLUDED.embedding_model,
+                        embedding_dimensions=EXCLUDED.embedding_dimensions,
+                        updated_at=EXCLUDED.updated_at""",
+                    (
+                        note_id,
+                        section.heading,
+                        section.content,
+                        section.review_stage.value if hasattr(section.review_stage, "value") else section.review_stage,
+                        section.mastery_score,
+                        section.next_review_date,
+                        section.last_reviewed_at,
+                        section.review_count,
+                        section.embedding,
+                        section.embedding_model,
+                        len(section.embedding),
+                        section.created_at or now,
+                        now,
+                    ),
+                )
+        return note_id
 
     def update_note_metadata(self, note_id: int, *, title: str, topic: str, tags: list[str]) -> None:
         self.db.update("notes", {"title": title, "topic": topic, "tags": tags, "updated_at": datetime.now()},
@@ -399,6 +481,21 @@ class NoteRepository:
 
     def fetch_telegram_users(self) -> list[dict]:
         return self.db.fetch_all("SELECT * FROM telegram_users WHERE active=TRUE")
+
+    def fetch_active_notes(self) -> list[dict]:
+        """Return active notes for startup reconciliation."""
+        return self.db.fetch_all(
+            "SELECT note_id, file_path FROM notes WHERE status = 'active'"
+        )
+
+    def mark_note_deleted(self, note_id: int) -> None:
+        """Soft-delete a note while preserving sections and review history."""
+        self.db.update(
+            "notes",
+            {"status": "deleted", "updated_at": datetime.now()},
+            "note_id = %s",
+            (note_id,),
+        )
 
     def _update_review_history(
         self, note_id: int,

@@ -67,6 +67,10 @@ class llm_config(AppBaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     ollama_chat_model: str = "gemma4"
     embedding_model: str = "nomic-embed-text"
+    embedding_provider: str = "ollama"
+    mlx_embedding_model_path: str = "/Users/raj/AI/models/embeddings/qwen3-embedding-0.6b-8bit"
+    mlx_embedding_batch_size: int = 32
+    mlx_embedding_max_length: int = 512
     gemini_api_key: str = ""
     gemini_chat_model: str = "gemini-2.5-flash"
     llm_provider: str = "ollama"

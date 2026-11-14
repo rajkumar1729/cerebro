@@ -29,6 +29,7 @@ elif len(sys.argv) > 1 and sys.argv[1] == "watch":
             on_created_callback=service.handle_note_created,
             on_modified_callback=service.handle_note_modified,
             on_deleted_callback=service.handle_note_deleted,
+            on_moved_callback=service.handle_note_moved,
         )
         observer.start()
         try:

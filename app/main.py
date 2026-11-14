@@ -33,6 +33,7 @@ async def lifespan(app: FastAPI):
             on_created_callback=obsidian_service.handle_note_created,
             on_modified_callback=obsidian_service.handle_note_modified,
             on_deleted_callback=obsidian_service.handle_note_deleted,
+            on_moved_callback=obsidian_service.handle_note_moved,
         )
         vault_observer.start()
         logger.info("Vault observer started successfully")

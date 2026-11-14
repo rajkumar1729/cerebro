@@ -64,6 +64,7 @@ class Note(BaseModel):
     created_at: str | datetime = Field(..., description="The timestamp when the note was created.")
     updated_at: str | datetime = Field(..., description="The timestamp when the note was last updated.")
     status: STATUS = Field(default="active", description="The status of the note (e.g., active, archived).")
+    source_hash: str | None = Field(None, description="SHA-256 hash of the indexed source file.")
 
     @field_validator("title", mode="before")
     @classmethod
