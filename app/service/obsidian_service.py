@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import difflib
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,7 +33,16 @@ class NoteSnapshot:
     tags: list[str]
     content: str
     source_hash: str
-    sections: dict[str, str]
+    sections: list["ParsedSection"]
+
+
+@dataclass(frozen=True)
+class ParsedSection:
+    heading: str
+    content: str
+    content_hash: str
+    heading_depth: int
+    source_order: int
 
 
 class ObsidianService:
@@ -166,7 +177,7 @@ class ObsidianService:
             tags=tags,
             content=content,
             source_hash=source_hash,
-            sections=self._parse_sections(content),
+            sections=self._parse_section_records(content),
         )
 
     def _find_existing_note(self, snapshot: NoteSnapshot) -> Note | None:
@@ -182,7 +193,15 @@ class ObsidianService:
             return legacy
         return None
 
-    def _parse_sections(self, content: str) -> dict[str, str]:
+    @staticmethod
+    def _normalize_section_content(content: str) -> str:
+        return "\n".join(line.rstrip() for line in content.replace("\r\n", "\n").splitlines()).strip()
+
+    @classmethod
+    def _section_content_hash(cls, content: str) -> str:
+        return hashlib.sha256(cls._normalize_section_content(content).encode("utf-8")).hexdigest()
+
+    def _parse_section_records(self, content: str) -> list[ParsedSection]:
         """Split Markdown into heading-based sections, ignoring fenced code."""
         heading_pattern = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$", re.MULTILINE)
         matches: list[tuple[int, int, int, str]] = []
@@ -204,12 +223,17 @@ class ObsidianService:
             offset += len(line)
 
         if not matches:
-            return {"Overview": content.strip()}
+            body = content.strip()
+            return [ParsedSection("Overview", body, self._section_content_hash(body), 0, 0)]
 
-        sections: dict[str, str] = {}
+        sections: list[ParsedSection] = []
+        used_headings: set[str] = set()
         intro_content = content[:matches[0][0]].strip()
         if intro_content:
-            sections["Overview"] = intro_content
+            sections.append(ParsedSection(
+                "Overview", intro_content, self._section_content_hash(intro_content), 0, 0,
+            ))
+            used_headings.add("Overview")
 
         hierarchy: list[tuple[int, str]] = []
         for index, (_, heading_end, level, title) in enumerate(matches):
@@ -218,33 +242,99 @@ class ObsidianService:
             heading_title = " › ".join(name for _, name in hierarchy)
             end_pos = matches[index + 1][0] if index + 1 < len(matches) else len(content)
             body = content[heading_end:end_pos].strip()
-            if heading_title in sections:
+            if heading_title in used_headings:
                 suffix = 2
-                while f"{heading_title} ({suffix})" in sections:
+                while f"{heading_title} ({suffix})" in used_headings:
                     suffix += 1
                 heading_title = f"{heading_title} ({suffix})"
-            sections[heading_title] = body
+            used_headings.add(heading_title)
+            sections.append(ParsedSection(
+                heading_title, body, self._section_content_hash(body), level, len(sections),
+            ))
         return sections
+
+    def _parse_sections(self, content: str) -> dict[str, str]:
+        """Compatibility view of parsed sections for callers that only need text."""
+        return {section.heading: section.content for section in self._parse_section_records(content)}
+
+    def _match_sections(
+        self,
+        parsed_sections: list[ParsedSection],
+        existing_sections: list[NoteSection],
+        aliases: list[dict],
+    ) -> tuple[list[tuple[ParsedSection, NoteSection | None]], set[int]]:
+        """Match current sections to old rows conservatively, without reassigning mastery."""
+        candidates = {
+            section.section_id: section
+            for section in existing_sections
+            if section.section_id is not None
+        }
+        alias_map: dict[str, set[int]] = {}
+        for alias in aliases:
+            if alias.get("section_id") in candidates:
+                alias_map.setdefault(alias["heading"], set()).add(alias["section_id"])
+        used: set[int] = set()
+        matches: list[tuple[ParsedSection, NoteSection | None]] = []
+
+        def available(rows: list[NoteSection]) -> list[NoteSection]:
+            return [row for row in rows if row.section_id not in used]
+
+        for parsed in parsed_sections:
+            old: NoteSection | None = None
+            exact = available([row for row in candidates.values() if row.heading == parsed.heading])
+            if len(exact) == 1:
+                old = exact[0]
+            if old is None:
+                alias_ids = alias_map.get(parsed.heading, set()) - used
+                alias_rows = [candidates[row_id] for row_id in alias_ids]
+                if len(alias_rows) == 1:
+                    old = alias_rows[0]
+            if old is None:
+                same_hash = available([
+                    row for row in candidates.values()
+                    if (row.content_hash or self._section_content_hash(row.content or "")) == parsed.content_hash
+                ])
+                if len(same_hash) == 1:
+                    old = same_hash[0]
+            if old is None and parsed.content:
+                scored = []
+                normalized = self._normalize_section_content(parsed.content)
+                for row in available(list(candidates.values())):
+                    old_content = self._normalize_section_content(row.content or "")
+                    if not old_content:
+                        continue
+                    score = difflib.SequenceMatcher(None, old_content, normalized).ratio()
+                    scored.append((score, row))
+                scored.sort(key=lambda item: item[0], reverse=True)
+                if scored and scored[0][0] >= 0.90 and (
+                    len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.05
+                ):
+                    old = scored[0][1]
+            if old is not None and old.section_id is not None:
+                used.add(old.section_id)
+            matches.append((parsed, old))
+        return matches, {
+            section_id for section_id, section in candidates.items()
+            if section_id not in used and section.status == "active"
+        }
 
     def _build_section_models(
         self, snapshot: NoteSnapshot, note: Note | None
     ) -> tuple[Note, list[NoteSection], list[int]]:
         now = datetime.now()
         existing_sections = self.note_repo.fetch_sections_by_note_id(note.id) if note and note.id else []
-        existing_by_heading = {section.heading: section for section in existing_sections}
-        deleted_ids = [
-            section.section_id
-            for heading, section in existing_by_heading.items()
-            if heading not in snapshot.sections and section.section_id is not None
-        ]
+        aliases = self.note_repo.fetch_section_aliases_by_note_id(note.id) if note and note.id else []
+        matches, unmatched_ids = self._match_sections(snapshot.sections, existing_sections, aliases)
         sections: list[NoteSection] = []
 
-        for heading, body in snapshot.sections.items():
-            old = existing_by_heading.get(heading)
+        for parsed, old in matches:
+            heading, body = parsed.heading, parsed.content
             content_changed = old is None or (old.content or "") != body
+            heading_changed = old is not None and old.heading != heading
             model_changed = old is None or old.embedding_model != self.ollama_embedder.model
 
-            if old is not None and not content_changed and not model_changed and old.embedding:
+            needs_embedding = old is None or content_changed or heading_changed or model_changed or not old.embedding
+            if old is not None and not needs_embedding:
                 embedding = old.embedding
                 stage = old.review_stage
                 mastery_score = old.mastery_score
@@ -278,9 +368,14 @@ class ObsidianService:
 
             sections.append(NoteSection(
                 section_id=old.section_id if old is not None else None,
+                section_uid=(old.section_uid if old and old.section_uid else str(uuid.uuid4())),
                 note_id=note.id if note and note.id else 0,
                 heading=heading,
                 content=body,
+                content_hash=parsed.content_hash,
+                heading_depth=parsed.heading_depth,
+                source_order=parsed.source_order,
+                status="active",
                 review_stage=stage,
                 mastery_score=mastery_score,
                 next_review_date=next_review_date,
@@ -303,7 +398,7 @@ class ObsidianService:
             status="active",
             source_hash=snapshot.source_hash,
         )
-        return note_model, sections, deleted_ids
+        return note_model, sections, sorted(unmatched_ids)
 
     def _ingest_path(self, note_path: Path | str) -> bool:
         """Idempotently ingest one note. Returns True when work was committed."""

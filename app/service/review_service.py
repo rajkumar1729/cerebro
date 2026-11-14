@@ -74,8 +74,9 @@ class ReviewService:
         if missing_types:
             raise RuntimeError("The LLM omitted required question type(s): " + ", ".join(missing_types))
         questions = [q.model_dump() for q in generated.questions]
-        questions = self.note_repo.replace_questions(section_id, questions)
-        session_id = self.note_repo.create_session(telegram_user_id, section_id)
+        session_id, questions = self.note_repo.create_review_session_with_questions(
+            telegram_user_id, section_id, questions,
+        )
         return {"session_id": session_id, "section": section, "questions": questions}
 
     def evaluate_text_answer(self, question: str, reference_answer: str, user_answer: str) -> dict:
