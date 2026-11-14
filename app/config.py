@@ -74,6 +74,10 @@ class llm_config(AppBaseSettings):
     gemini_api_key: str = ""
     gemini_chat_model: str = "gemini-2.5-flash"
     llm_provider: str = "ollama"
+    mlx_llm_model_path: str = "/Users/raj/AI/models/llm/gemma-4-e2b"
+    mlx_llm_max_tokens: int = 768
+    mlx_llm_temperature: float = 0.2
+    mlx_llm_top_p: float = 0.95
 
 class Obsidian_http_config(AppBaseSettings):
     """Configuration for the Obsidian HTTP/MCP-compatible server."""

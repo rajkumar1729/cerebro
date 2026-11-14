@@ -31,9 +31,9 @@ flowchart LR
 | Obsidian service | Loads frontmatter, parses section headings (including nested heading paths), embeds section text, inserts/updates note and section rows, removes deleted sections, and deletes a note on file deletion. At API startup, it scans the vault to reconcile pre-existing notes. | Repository and Ollama embedding client. |
 | PostgreSQL client/repository | Provides connection pooling, schema initialization, CRUD, due-section queries, question/session persistence, similarity ranking, and transactional session completion/SRS updates. | Existing PostgreSQL reachable from the containers. |
 | Embedding client | Calls Ollama's embedding endpoint using the configured embedding model. Document and query text receive the model's document/query prefixes. | Ollama endpoint and model. |
-| Review service | Selects due sections, loads previous weak feedback, generates a question set, evaluates text/voice answers, records answers, asks for a session overview, and invokes the final SRS update. | Repository plus configured Ollama chat or Gemini client. |
+| Review service | Selects due sections, loads previous weak feedback, generates a question set, evaluates text/voice answers, records answers, asks for a session overview, and invokes the final SRS update. | Repository plus configured Ollama, MLX Gemma, or Gemini client. |
 | Telegram bot | Polls Telegram; registers users; shows due topics; creates review sessions; displays MCQ/MSQ buttons and SAQ answer modes; validates MCQ/MSQ locally; routes text/voice SAQ responses to the evaluation service; sends daily reminders via JobQueue. | Telegram token/API; PostgreSQL; LLM; Gemini key for voice evaluation unless a future audio-capable client is configured. |
-| LLM clients | Ollama handles question generation, text evaluation, and summaries. Gemini supports structured generation/evaluation and raw audio input. Audio is downloaded as bytes and sent with its MIME type; no local audio transcoding is performed. | Ollama and/or Gemini credentials according to provider and task. |
+| LLM clients | Ollama handles question generation, text evaluation, and summaries. MLX Gemma handles local text/audio generation and evaluation through `mlx-vlm`. Gemini supports hosted structured generation/evaluation and raw audio input. | Ollama, MLX model files, and/or Gemini credentials according to provider and task. |
 | MCP / Obsidian HTTP clients | Optional client modules in the tree, but not part of the active ingestion path. The current watcher reads the mounted filesystem directly. | Only relevant if separately invoked/integrated. |
 
 ## Container and deployment architecture
@@ -42,7 +42,7 @@ flowchart LR
 
 - `cerebro`: builds the `cerebro:latest` image and runs one container. Its launcher starts the API, waits for `/health`, then starts Telegram polling. Both processes share the container environment. The service mounts `${OBSIDIAN_VAULT_PATH}` at `/vault` read-only, exposes port 8000, and reports API health through `/health`.
 - `postgres`: runs `postgres:16-alpine` with a named `postgres_data` volume. Cerebro depends on the PostgreSQL health check and connects to it at `postgres:5432`. The database is not published to the host by default.
-- Ollama remains external by default at `http://host.docker.internal:11434`. Compose adds the host-gateway mapping for Linux; on other Docker environments `host.docker.internal` is generally provided by Docker Desktop. Gemini is an optional hosted LLM provider and uses `GEMINI_API_KEY`.
+- Ollama remains external by default at `http://host.docker.internal:11434`. Compose adds the host-gateway mapping for Linux; on other Docker environments `host.docker.internal` is generally provided by Docker Desktop. Gemini is an optional hosted LLM provider and uses `GEMINI_API_KEY`. MLX Gemma is a local Apple Silicon provider and runs outside the Docker image.
 
 Configuration is loaded from environment variables / `.env`; `.env.example` documents expected values. Key settings include `OBSIDIAN_VAULT_PATH`, PostgreSQL host/port/user/password/database and pool sizes, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USERS`, `TELEGRAM_REMINDER_TIME`, `LLM_PROVIDER`, Ollama endpoint/model names, and `GEMINI_API_KEY`. The API needs the vault mount; Telegram does not.
 
@@ -191,7 +191,7 @@ sequenceDiagram
 
 `/start` authorizes (when an allow-list is configured), upserts the Telegram user's chat details, and then displays topics. `/topics` also works directly. A scheduled JobQueue task at `TELEGRAM_REMINDER_TIME` sends a reminder to registered active users when due content exists. This is a reminder, not automatic session creation.
 
-MCQ/MSQ feedback is immediate and local: selected option text is compared as a set with the persisted reference key. The bot does not call the LLM for those answers. SAQ typed text and raw voice bytes are evaluated by the configured LLM path. The default Ollama client supports text but does not support raw audio, so voice evaluation requires Gemini credentials; when configured, voice evaluation can use Gemini even if Ollama is the selected general provider.
+MCQ/MSQ feedback is immediate and local: selected option text is compared as a set with the persisted reference key. The bot does not call the LLM for those answers. SAQ typed text and raw voice bytes are evaluated by the configured LLM path. Ollama remains text-only; voice evaluation can use local MLX Gemma audio support or Gemini multimodal input.
 
 ## Review and scheduling flows
 

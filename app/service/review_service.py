@@ -18,6 +18,14 @@ class ReviewService:
         settings = AppSettings().llm
         if llm_chat_client is not None:
             self.llm_chat_client = llm_chat_client
+        elif settings.llm_provider.lower() == "mlx":
+            from app.client.llm.mlx_gemma import MLXGemmaClient
+            self.llm_chat_client = MLXGemmaClient(
+                settings.mlx_llm_model_path,
+                max_tokens=settings.mlx_llm_max_tokens,
+                temperature=settings.mlx_llm_temperature,
+                top_p=settings.mlx_llm_top_p,
+            )
         elif settings.gemini_api_key and settings.llm_provider.lower() == "gemini":
             from app.client.llm.gemini_client import GeminiAIClient
             self.llm_chat_client = GeminiAIClient()
@@ -79,7 +87,7 @@ class ReviewService:
             from app.client.llm.gemini_client import GeminiAIClient
             method = GeminiAIClient().evaluate_audio_answer
         if method is None:
-            raise RuntimeError("Voice evaluation requires GEMINI_API_KEY for Gemini multimodal audio input")
+            raise RuntimeError("Voice evaluation requires an audio-capable provider such as MLX Gemma or Gemini")
         return method(question, reference_answer, audio, mime_type).model_dump()
 
     def record_answer(self, session_id: int, question: dict, user_answer: str, result: dict) -> dict:

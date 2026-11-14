@@ -22,7 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = []
-mlx = ["mlx-embeddings>=0.0.3"]
+mlx = ["mlx-embeddings>=0.0.3", "mlx-vlm>=0.4.3"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]

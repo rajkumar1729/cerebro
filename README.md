@@ -33,6 +33,8 @@ See [.env.example](.env.example). The main settings are:
 - `OLLAMA_BASE_URL`, `OLLAMA_CHAT_MODEL`, `EMBEDDING_MODEL`: question generation and embeddings.
 - `EMBEDDING_PROVIDER`: `ollama` by default, or `mlx` for a local Apple Silicon model.
 - `MLX_EMBEDDING_MODEL_PATH`: local MLX model directory when `EMBEDDING_PROVIDER=mlx`.
+- `LLM_PROVIDER`: `ollama` by default, `gemini`, or `mlx` for local Gemma inference.
+- `MLX_LLM_MODEL_PATH`: local MLX Gemma model directory when `LLM_PROVIDER=mlx`.
 - `TELEGRAM_BOT_TOKEN`: bot token. `/start` registers a chat for reminders.
 - `TELEGRAM_ALLOWED_USERS`: optional comma-separated Telegram user IDs. Empty means any Telegram user can access the bot.
 - `GEMINI_API_KEY`: required for direct OGG audio evaluation. `GEMINI_CHAT_MODEL` selects its multimodal model.
@@ -43,10 +45,12 @@ For MLX embeddings on Apple Silicon, install the optional dependency and run Cer
 pip install -e '.[mlx]'
 export EMBEDDING_PROVIDER=mlx
 export MLX_EMBEDDING_MODEL_PATH=/Users/raj/AI/models/embeddings/qwen3-embedding-0.6b-8bit
+export LLM_PROVIDER=mlx
+export MLX_LLM_MODEL_PATH=/Users/raj/AI/models/llm/gemma-4-e2b
 python -m app
 ```
 
-The Docker image remains Ollama-oriented; MLX is not installed in the container and the macOS model path is not mounted into it.
+The Docker image remains Ollama-oriented; MLX is not installed in the container and the macOS model paths are not mounted into it. MLX Gemma 4 supports local text and audio evaluation through `mlx-vlm`.
 
 ## Review behavior
 
