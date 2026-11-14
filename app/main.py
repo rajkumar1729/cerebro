@@ -12,6 +12,7 @@ from app.router import search
 from app.client.watcher.observer import VaultObserver
 from app.service.obsidian_service import ObsidianService
 from app.repository.note_repository import NoteRepository
+from app.service.review_service import ReviewService
 
 logger = setup_logging()
 
@@ -20,6 +21,8 @@ logger = setup_logging()
 async def lifespan(app: FastAPI):
     logger.info("Initializing PostgreSQL schema on application startup...")
     repo = NoteRepository()
+    daily_review_service = ReviewService(repo)
+    daily_review_service.start_daily_scheduler()
     logger.info("PostgreSQL schema initialization complete.")
 
     logger.info("Starting VaultObserver for automated Obsidian note tracking...")
@@ -46,6 +49,7 @@ async def lifespan(app: FastAPI):
         logger.exception("Failed to start required Vault observer: %s", e)
         if 'obsidian_service' in locals():
             obsidian_service.stop_ingestion_worker()
+        daily_review_service.stop_daily_scheduler()
         repo.db.close()
         raise
 
@@ -60,6 +64,7 @@ async def lifespan(app: FastAPI):
             logger.error(f"Error stopping Vault observer: {e}")
     if 'obsidian_service' in locals():
         obsidian_service.stop_ingestion_worker()
+    daily_review_service.stop_daily_scheduler()
     repo.db.close()
 
 

@@ -63,6 +63,17 @@ class TelegramClient:
         except ValueError:
             reminder_time = datetime.time(hour=9, minute=0, tzinfo=TIMEZONE)
         self.app.job_queue.run_daily(self._morning_task, time=reminder_time, name="daily_due_review")
+        self.app.job_queue.run_daily(
+            self._daily_generation_task,
+            time=datetime.time(hour=0, minute=0, tzinfo=TIMEZONE),
+            name="daily_question_generation",
+        )
+
+    async def _daily_generation_task(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        try:
+            await asyncio.to_thread(self.review_service.prepare_daily_stage)
+        except Exception:
+            logger.exception("Midnight daily review generation failed")
 
     async def _post_init(self, application: Application) -> None:
         await application.bot.set_my_commands([
@@ -134,8 +145,15 @@ class TelegramClient:
             logger.exception("Could not create review session for section %s", section_id)
             await query.edit_message_text(f"Could not prepare this review: {exc}")
             return
+        answered_ids = created.get("answered_ids", set())
+        next_index = next(
+            (index for index, question in enumerate(created["questions"])
+             if question.get("question_id") not in answered_ids),
+            len(created["questions"]),
+        )
         self.sessions[update.effective_user.id] = {
-            **created, "index": 0, "answers": [], "selected": set(), "waiting_for": None,
+            **created, "index": next_index, "answers": created.get("answers", []),
+            "selected": set(), "waiting_for": None,
         }
         await self._render(query, update.effective_user.id, edit=True)
 
