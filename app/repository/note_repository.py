@@ -141,6 +141,9 @@ DEFAULT_SCHEMA_MIGRATIONS = [
             CHECK (status IN ('generating','ready','in_progress','completed','failed')),
         total_sections INTEGER NOT NULL DEFAULT 0,
         generated_at TIMESTAMP,
+        generation_started_at TIMESTAMP,
+        next_generation_at TIMESTAMP,
+        generation_attempts INTEGER NOT NULL DEFAULT 0,
         completed_at TIMESTAMP,
         final_score INTEGER,
         final_summary TEXT,
@@ -160,6 +163,9 @@ DEFAULT_SCHEMA_MIGRATIONS = [
     );
     CREATE INDEX IF NOT EXISTS daily_review_questions_stage_idx
         ON daily_review_questions(stage_id, section_id, position);
+    ALTER TABLE daily_review_stages ADD COLUMN IF NOT EXISTS generation_started_at TIMESTAMP;
+    ALTER TABLE daily_review_stages ADD COLUMN IF NOT EXISTS next_generation_at TIMESTAMP;
+    ALTER TABLE daily_review_stages ADD COLUMN IF NOT EXISTS generation_attempts INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE review_sessions ADD COLUMN IF NOT EXISTS daily_stage_id BIGINT
         REFERENCES daily_review_stages(stage_id) ON DELETE SET NULL;
     CREATE INDEX IF NOT EXISTS review_sessions_daily_stage_idx
@@ -475,6 +481,45 @@ class NoteRepository:
                 raise RuntimeError(f"Could not create daily review stage for {review_date}")
             return dict(row)
 
+    def claim_daily_stage_generation(
+        self, review_date: date, lease_seconds: int = 900
+    ) -> tuple[dict, bool]:
+        """Claim one generation lease for a date; stale leases can be recovered."""
+        with self.db.transaction() as cursor:
+            cursor.execute(
+                """INSERT INTO daily_review_stages(review_date)
+                VALUES (%s) ON CONFLICT (review_date) DO NOTHING""", (review_date,),
+            )
+            cursor.execute(
+                "SELECT * FROM daily_review_stages WHERE review_date=%s FOR UPDATE",
+                (review_date,),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise RuntimeError(f"Could not create daily review stage for {review_date}")
+            stage = dict(row)
+            if stage["status"] in {"ready", "in_progress", "completed"}:
+                return stage, False
+            now = datetime.now()
+            if stage.get("next_generation_at") and stage["next_generation_at"] > now:
+                return stage, False
+            lease_active = (
+                stage.get("generation_started_at") is not None
+                and (now - stage["generation_started_at"]).total_seconds() < lease_seconds
+            )
+            if lease_active:
+                return stage, False
+            cursor.execute(
+                """UPDATE daily_review_stages
+                SET status='generating', generation_started_at=CURRENT_TIMESTAMP,
+                    generation_attempts=generation_attempts+1,
+                    updated_at=CURRENT_TIMESTAMP, last_error=NULL
+                WHERE stage_id=%s RETURNING *""",
+                (stage["stage_id"],),
+            )
+            claimed = cursor.fetchone()
+            return dict(claimed), True
+
     def fetch_daily_stage(self, review_date: date) -> dict | None:
         return self.db.fetch_one(
             "SELECT * FROM daily_review_stages WHERE review_date=%s", (review_date,)
@@ -507,16 +552,41 @@ class NoteRepository:
         self.db.update(
             "daily_review_stages",
             {"status": "ready", "total_sections": total_sections,
-             "generated_at": datetime.now(), "updated_at": datetime.now(), "last_error": None},
+             "generated_at": datetime.now(), "generation_started_at": None,
+             "next_generation_at": None, "updated_at": datetime.now(), "last_error": None},
             "stage_id=%s", (stage_id,),
+        )
+
+    def mark_daily_stage_in_progress(self, stage_id: int) -> None:
+        self.db.update(
+            "daily_review_stages",
+            {"status": "in_progress", "updated_at": datetime.now()},
+            "stage_id=%s AND status='ready'", (stage_id,),
+        )
+
+    def update_daily_stage_summary(self, stage_id: int, score: int, summary: str) -> None:
+        self.db.update(
+            "daily_review_stages",
+            {"final_score": score, "final_summary": summary, "updated_at": datetime.now()},
+            "stage_id=%s AND status <> 'completed'", (stage_id,),
         )
 
     def mark_daily_stage_failed(self, stage_id: int, error: str) -> None:
         self.db.update(
             "daily_review_stages",
-            {"status": "failed", "last_error": error[:4000], "updated_at": datetime.now()},
+            {"status": "failed", "last_error": error[:4000],
+             "generation_started_at": None,
+             "next_generation_at": datetime.now() + timedelta(minutes=5),
+             "updated_at": datetime.now()},
             "stage_id=%s", (stage_id,),
         )
+
+    def cleanup_daily_stages(self, before_date: date) -> int:
+        with self.db.transaction() as cursor:
+            cursor.execute(
+                "DELETE FROM daily_review_stages WHERE review_date < %s", (before_date,)
+            )
+            return cursor.rowcount
 
     def fetch_daily_stage_questions(self, stage_id: int, section_id: int) -> list[dict]:
         rows = self.db.fetch_all(
@@ -541,51 +611,47 @@ class NoteRepository:
             for row in rows
         ]
 
-    def update_section_after_review(
-        self, section_id: int,
-        score: int | None = None,
-        user_answer: str | None = None,
-        llm_feedback: str | None = None,
-        satisfied: bool | None = None,
-    ) -> None:
-        """Update section stage, score, and next review date after a review, and log history."""
-        logger.info("Updating section after review for section ID %s", section_id)
-        section_dict = self.db.fetch_one(
-            "SELECT * FROM note_sections WHERE section_id = %s",
-            (section_id,)
+    def fetch_daily_stage_sections(self, review_date: date) -> list[dict]:
+        """Return the sections captured by the locked daily stage."""
+        return self.db.fetch_all(
+            """SELECT DISTINCT ON (s.section_id)
+            s.*, n.title AS note_title, n.topic AS note_topic, n.file_path,
+            d.stage_id, d.status AS daily_stage_status
+            FROM daily_review_questions q
+            JOIN daily_review_stages d ON d.stage_id=q.stage_id
+            JOIN note_sections s ON s.section_id=q.section_id
+            JOIN notes n ON n.note_id=s.note_id
+            WHERE d.review_date=%s
+              AND d.status IN ('ready','in_progress','completed')
+              AND NOT EXISTS (
+                  SELECT 1 FROM review_sessions rs
+                  WHERE rs.daily_stage_id=d.stage_id
+                    AND rs.section_id=s.section_id
+                    AND rs.completed_at IS NOT NULL
+              )
+            ORDER BY s.section_id, q.position""", (review_date,),
         )
-        if section_dict is None:
-            raise ValueError(f"Section with ID {section_id} not found")
 
-        current_stage = MasteryStage(section_dict["review_stage"])
-        passed = satisfied if satisfied is not None else (score is not None and score >= 3)
-        new_stage = current_stage.next_stage if passed else current_stage
-
-        now = datetime.now()
-        next_review = today() + timedelta(days=new_stage.interval_days if passed else 1)
-
-        update_values = {
-            "review_count": section_dict["review_count"] + 1,
-            "review_stage": new_stage.value,
-            "mastery_score": new_stage.stage_weight,
-            "interval_days": new_stage.interval_days if passed else 1,
-            "next_review_date": next_review,
-            "last_reviewed_at": now,
-            "updated_at": now,
-        }
-
-        with self.db.transaction() as cursor:
-            sets = ", ".join(f"{column} = %s" for column in update_values)
-            cursor.execute(
-                f"UPDATE note_sections SET {sets} WHERE section_id = %s",
-                [*update_values.values(), section_id],
-            )
-            cursor.execute(
-                """INSERT INTO review_history
-                (note_id, section_id, review_date, score, user_answer, llm_feedback)
-                VALUES (%s, %s, %s, %s, %s, %s)""",
-                (section_dict["note_id"], section_id, now, score, user_answer, llm_feedback),
-            )
+    def fetch_daily_stage_progress(self, review_date: date) -> list[dict]:
+        """Return every section in today's stage with its completion indicator."""
+        return self.db.fetch_all(
+            """SELECT DISTINCT ON (s.section_id)
+            s.*, n.title AS note_title, n.topic AS note_topic, n.file_path,
+            d.stage_id, d.status AS daily_stage_status,
+            EXISTS (
+                SELECT 1 FROM review_sessions rs
+                WHERE rs.daily_stage_id=d.stage_id
+                  AND rs.section_id=s.section_id
+                  AND rs.completed_at IS NOT NULL
+            ) AS completed_today
+            FROM daily_review_questions q
+            JOIN daily_review_stages d ON d.stage_id=q.stage_id
+            JOIN note_sections s ON s.section_id=q.section_id
+            JOIN notes n ON n.note_id=s.note_id
+            WHERE d.review_date=%s
+              AND d.status IN ('ready','in_progress','completed')
+            ORDER BY s.section_id, q.position""", (review_date,),
+        )
 
     def fetch_section(self, section_id: int) -> dict | None:
         return self.db.fetch_one(
@@ -707,7 +773,8 @@ class NoteRepository:
 
     def fetch_daily_stage_answers(self, stage_id: int) -> list[dict]:
         return self.db.fetch_all(
-            """SELECT a.question, a.user_answer, a.reference_answer, a.satisfied, a.feedback
+            """SELECT s.section_id, a.daily_question_id, a.question, a.user_answer,
+            a.reference_answer, a.satisfied, a.feedback
             FROM review_answers a JOIN review_sessions s ON s.session_id=a.session_id
             WHERE s.daily_stage_id=%s ORDER BY s.section_id, a.answered_at""", (stage_id,),
         )

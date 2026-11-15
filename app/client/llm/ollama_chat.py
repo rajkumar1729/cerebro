@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from app.logging_config import get_logger
 from app.config import AppSettings, llm_config
-from app.model.question import MCQ, MSQ, SEQ, QuestionList
+from app.model.question import MCQ, MSQ, SEQ, QuestionList, AnswerEvaluation
 
 settings = AppSettings()
 
@@ -42,15 +42,6 @@ Return a JSON object adhering strictly to this schema, with at least one useful 
 class ValidateAnswerResponse(BaseModel):
     correct: bool
     reasoning: str
-
-
-class AnswerEvaluation(BaseModel):
-    satisfied: bool
-    score: int
-    strengths: list[str] = []
-    weaknesses: list[str] = []
-    feedback: str
-    transcription: str | None = None
 
 
 class OllamaChatClient:

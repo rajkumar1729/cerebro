@@ -21,12 +21,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = []
+test = ["pytest>=8.0.0"]
 mlx = ["mlx-embeddings>=0.0.3", "mlx-vlm>=0.4.3"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["test"]
 pythonpath = ["."]

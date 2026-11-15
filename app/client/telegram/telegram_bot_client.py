@@ -119,14 +119,29 @@ class TelegramClient:
         if not self._authorized(update):
             await update.effective_message.reply_text("This bot is not enabled for your account.")
             return
-        due = await asyncio.to_thread(self.review_service.get_due_reviews_for_today)
-        if not due:
+        progress = await asyncio.to_thread(self.review_service.get_daily_progress_for_today)
+        if progress["stage"] and progress["stage"].get("status") == "failed":
+            await update.effective_message.reply_text(
+                "Today's review generation failed. Please try again later or inspect /review/today/status."
+            )
+            return
+        sections = progress["sections"]
+        due = [row for row in sections if not row.get("completed_today")]
+        completed = [row for row in sections if row.get("completed_today")]
+        if not due and not completed:
             await update.effective_message.reply_text("Nothing is due today. Nice work.")
             return
         keyboard = [[InlineKeyboardButton(
             f"{row['note_title']} · {row['heading']}", callback_data=f"topic_{row['section_id']}"
         )] for row in due]
-        await update.effective_message.reply_text("Choose a due section:", reply_markup=InlineKeyboardMarkup(keyboard))
+        message = "Choose a pending section:"
+        if completed:
+            message += "\n\n✅ Completed today:\n" + "\n".join(
+                f"• {row['note_title']} · {row['heading']}" for row in completed
+            )
+        await update.effective_message.reply_text(
+            message, reply_markup=InlineKeyboardMarkup(keyboard) if keyboard else None,
+        )
 
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_message.reply_text("MCQ/MSQ use buttons. Short answers accept text or voice. Every answer is evaluated and saved; weak sections return tomorrow.")

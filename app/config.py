@@ -114,6 +114,7 @@ class CerebroConfig(AppBaseSettings):
     schedule_file: str = "cerebro_schedule.json"
     review_log_dir: str = "cerebro_reviews"
     review_intervals: list[int] = Field(default_factory=lambda: [1, 3, 7, 14, 30, 60, 120])
+    review_stage_retention_days: int = 140
 
     @field_validator("mcp_args", mode="after")
     @classmethod

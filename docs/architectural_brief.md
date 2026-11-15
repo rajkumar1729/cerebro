@@ -12,7 +12,7 @@ flowchart LR
     API -->|parse / embed| Embed[Ollama embeddings]
     API -->|schema, notes, sections,<br/>vectors, review data| PG[(Existing PostgreSQL<br/>host:5432)]
     API -->|HTTP| Client[HTTP clients]
-    Client -->|GET /review/today<br/>POST /review/submit| API
+    Client -->|GET /review/today<br/>POST /review/sessions| API
     Client -->|GET /search| API
 
     TG[Telegram users] <-->|Telegram Bot API polling<br/>messages, buttons, voice bytes| Bot[Telegram bot process<br/>python-telegram-bot]
@@ -232,7 +232,10 @@ The aggregate session is considered satisfied only when every answer is satisfie
 | `GET /docs` | FastAPI's generated Swagger UI. |
 | `GET /review/today` | Sections due on or before today. |
 | `GET /review/refresh` | Re-fetches the same due-section list. |
-| `POST /review/submit` | Direct/manual score submission and stage scheduling. This endpoint does **not** invoke LLM evaluation; when `satisfied` is omitted, score >= 3 determines pass. |
+| `POST /review/sessions` | Starts or resumes a persisted daily review session. |
+| `GET /review/sessions/{session_id}` | Returns persisted session progress without exposing answers. |
+| `POST /review/sessions/{session_id}/answers` | Evaluates and stores one answer. |
+| `POST /review/sessions/{session_id}/complete` | Completes a section session and updates its mastery schedule. |
 | `GET /search?q=...&limit=...` | Embeds a query with Ollama and ranks persisted section vectors in Python. |
 | `python -m app telegram` | Runs Telegram polling bot. |
 | `python -m app watch` | Standalone watcher mode; watches events but does not run startup reconciliation or API. |
@@ -249,7 +252,7 @@ The core flow is wired, but these are relevant if “production-ready” means r
 5. **Embedding service availability:** An ingestion failure for an individual file is logged and skipped during initial reconciliation. There is no durable retry queue; a later file event or container restart/reconciliation is needed to retry it.
 6. **Telegram API access and auth:** Telegram bot polling needs outbound internet access. The allow-list is optional; an empty list allows all users. Configure it for a private deployment.
 7. **LLM/provider dependency:** Ollama and Gemini are outside Compose. Models must be pulled/available in Ollama; Gemini API credentials are required for the current raw-audio path. LLM evaluation latency or failures can interrupt answering; the bot tells the user and permits retry.
-8. **Direct review API semantics:** `/review/submit` is a legacy/manual score pathway and bypasses the qualitative evaluation/session workflow. Use Telegram for the intended LLM-evaluated loop, or tighten/API-authenticate the route if exposed beyond a trusted network.
+8. **Review API semantics:** Reviews must use the persisted daily session workflow. There is no direct/manual mastery-update endpoint; clients must start a session, submit answers, and complete it.
 9. **Health depth and migrations:** `/health` does not verify downstream services. Schema creation is automatic but currently embedded in repository bootstrap rather than a separately versioned migration tool.
 10. **Path identity:** Note keys use the path string visible to the container. Keep the mount target stable (`/vault`) so a host-side location change does not create duplicate database identities.
 

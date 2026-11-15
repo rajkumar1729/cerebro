@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import List, Dict, Any
+from datetime import datetime, timedelta
 import threading
 import time
 
@@ -58,25 +59,32 @@ class ReviewService:
             if prepared_date != current_date:
                 try:
                     self.prepare_daily_stage()
+                    self.cleanup_old_daily_stages()
                     prepared_date = current_date
                 except Exception:
                     logger.exception("Daily review generation failed for %s", current_date)
             self._daily_stop.wait(timeout=30)
 
     def get_due_reviews_for_today(self) -> List[Dict[str, Any]]:
-        """Fetch all subtopics due for review today directly from NoteRepository."""
+        """Return the sections captured by today's locked review stage."""
         logger.info("Fetching today's scheduled subtopic reviews...")
         self.prepare_daily_stage()
-        return self.note_repo.fetch_sections_to_review_for_specific_date(today())
+        return self.note_repo.fetch_daily_stage_sections(today())
 
     def prepare_daily_stage(self) -> dict:
         """Generate and lock today's questions before clients consume them."""
-        stage = self.note_repo.get_or_create_daily_stage(today())
-        if stage["status"] == "ready":
+        stage, claimed = self.note_repo.claim_daily_stage_generation(today())
+        if not claimed and stage["status"] not in {"ready", "in_progress"}:
             return stage
         due = self.note_repo.fetch_sections_to_review_for_specific_date(today())
         try:
+            newly_added = 0
             for section in due:
+                existing = self.note_repo.fetch_daily_stage_questions(
+                    stage["stage_id"], section["section_id"],
+                )
+                if existing:
+                    continue
                 history = self.note_repo.fetch_review_context(section["section_id"])
                 weak = "\n".join(
                     str(row.get("llm_feedback") or "") for row in history
@@ -89,16 +97,59 @@ class ReviewService:
                 )
                 generated = self.llm_chat_client.generate_question(prompt)
                 questions = [q.model_dump() for q in generated.questions]
-                if not questions:
-                    raise RuntimeError(f"LLM generated no questions for section {section['section_id']}")
+                self._validate_generated_questions(questions, section["section_id"])
                 self.note_repo.lock_daily_stage_questions(
                     stage["stage_id"], section["section_id"], questions,
                 )
-            self.note_repo.mark_daily_stage_ready(stage["stage_id"], len(due))
+                newly_added += 1
+            if claimed:
+                self.note_repo.mark_daily_stage_ready(stage["stage_id"], len(due))
+            elif newly_added > 0:
+                self.note_repo.db.update(
+                    "daily_review_stages",
+                    {"total_sections": len(due), "updated_at": datetime.now()},
+                    "stage_id=%s", (stage["stage_id"],),
+                )
         except Exception as exc:
-            self.note_repo.mark_daily_stage_failed(stage["stage_id"], str(exc))
+            if claimed:
+                self.note_repo.mark_daily_stage_failed(stage["stage_id"], str(exc))
             raise
         return self.note_repo.fetch_daily_stage(today()) or stage
+
+    @staticmethod
+    def _validate_generated_questions(questions: list[dict], section_id: int) -> None:
+        if not questions:
+            raise ValueError(f"LLM generated no questions for section {section_id}")
+        allowed_types = {"mcq", "msq", "seq"}
+        for index, question in enumerate(questions):
+            question_type = question.get("type")
+            if question_type not in allowed_types:
+                raise ValueError(f"Invalid question type at position {index}")
+            if not str(question.get("question") or "").strip():
+                raise ValueError(f"Question {index} has no prompt")
+            if not str(question.get("explanation") or "").strip():
+                raise ValueError(f"Question {index} has no explanation")
+            options = question.get("options") or []
+            if question_type in {"mcq", "msq"}:
+                if len(options) < 2 or len(set(options)) != len(options):
+                    raise ValueError(f"Question {index} has invalid options")
+                answer = question.get("answer")
+                answers = [answer] if question_type == "mcq" else answer
+                if question_type == "mcq" and answer not in options:
+                    raise ValueError(f"MCQ {index} answer is not an option")
+                if question_type == "msq" and (
+                    not isinstance(answers, list) or not answers
+                    or not set(answers).issubset(set(options))
+                ):
+                    raise ValueError(f"MSQ {index} answers are invalid")
+            elif options:
+                raise ValueError(f"Sentence question {index} must have empty options")
+
+    def cleanup_old_daily_stages(self) -> int:
+        retention = AppSettings().cerebro.review_stage_retention_days
+        return self.note_repo.cleanup_daily_stages(
+            today() - timedelta(days=retention)
+        )
 
     def get_daily_questions_for_today(self) -> list[dict]:
         self.prepare_daily_stage()
@@ -110,31 +161,57 @@ class ReviewService:
             safe_questions.append({**row, "payload": payload})
         return safe_questions
 
-    def submit_review_result(
-        self,
-        section_id: int,
-        score: int,
-        user_answer: str | None = None,
-        llm_feedback: str | None = None,
-        satisfied: bool | None = None,
-    ) -> None:
-        """
-        Logs review history and advances subtopic mastery stage to its next schedule.
-        """
-        logger.info(f"Submitting review result for section_id {section_id} (Score: {score})")
-        self.note_repo.update_section_after_review(
-            section_id=section_id,
-            score=score,
-            user_answer=user_answer,
-            llm_feedback=llm_feedback,
-            satisfied=satisfied,
-        )
+    def get_daily_progress_for_today(self) -> dict:
+        self.prepare_daily_stage()
+        stage = self.note_repo.fetch_daily_stage(today())
+        sections = self.note_repo.fetch_daily_stage_progress(today())
+        answers = self.note_repo.fetch_daily_stage_answers(stage["stage_id"]) if stage else []
+        answered_by_section: dict[int, set[int]] = {}
+        for answer in answers:
+            answered_by_section.setdefault(answer["section_id"], set()).add(
+                answer["daily_question_id"]
+            )
+        for section in sections:
+            questions = self.note_repo.fetch_daily_stage_questions(
+                stage["stage_id"], section["section_id"],
+            ) if stage else []
+            answered_count = len(answered_by_section.get(section["section_id"], set()))
+            section["question_count"] = len(questions)
+            section["answered_count"] = answered_count
+            section["remaining_count"] = max(0, len(questions) - answered_count)
+        completed = [row for row in sections if row.get("completed_today")]
+        pending = [row for row in sections if not row.get("completed_today")]
+        return {
+            "stage": stage,
+            "sections": sections,
+            "completed_sections": len(completed),
+            "pending_sections": len(pending),
+            "summary": stage.get("final_summary") if stage else None,
+            "score": stage.get("final_score") if stage else None,
+        }
+
+    def get_daily_stage_status_for_today(self) -> dict:
+        stage = self.note_repo.fetch_daily_stage(today())
+        if stage is None:
+            stage = self.prepare_daily_stage()
+        progress = self.get_daily_progress_for_today() if stage.get("status") != "failed" else None
+        return {
+            "stage": stage,
+            "progress": progress,
+            "last_error": stage.get("last_error"),
+            "generation_attempts": stage.get("generation_attempts", 0),
+        }
 
     def start_section_review(self, telegram_user_id: int, section_id: int) -> dict:
         stage = self.prepare_daily_stage()
         section = self.note_repo.fetch_section(section_id)
         if section is None:
             raise ValueError(f"Section {section_id} not found")
+        active_today = {
+            row["section_id"] for row in self.note_repo.fetch_daily_stage_sections(today())
+        }
+        if section_id not in active_today:
+            raise ValueError(f"Section {section_id} is already completed or not active in today's review")
         questions = self.note_repo.fetch_daily_stage_questions(stage["stage_id"], section_id)
         if not questions:
             raise ValueError(f"Section {section_id} is not part of today's review stage")
@@ -144,6 +221,7 @@ class ReviewService:
                 telegram_user_id, section_id, daily_stage_id=stage["stage_id"],
             )
         )
+        self.note_repo.mark_daily_stage_in_progress(stage["stage_id"])
         saved_answers = self.note_repo.fetch_session_answers(session_id)
         answered_ids = {row.get("daily_question_id") for row in saved_answers}
         return {
@@ -243,6 +321,23 @@ class ReviewService:
         return "; ".join(answer) if isinstance(answer, list) else str(answer)
 
     def finish_section_review(self, session_id: int, section_id: int, section_title: str, answers: list[dict]) -> dict:
+        session_state = self.get_session_state(session_id)
+        session = session_state["session"]
+        if int(session["section_id"]) != int(section_id):
+            raise ValueError("Section does not belong to this review session")
+        if session.get("completed_at") is not None:
+            raise ValueError("Review session is already completed")
+        required_ids = {
+            question["question_id"] for question in session_state["questions"]
+        }
+        answered_ids = {
+            answer.get("daily_question_id") for answer in session_state["answers"]
+        }
+        missing_ids = required_ids - answered_ids
+        if missing_ids:
+            raise ValueError(
+                f"Cannot complete review session; {len(missing_ids)} question(s) remain unanswered"
+            )
         if not answers:
             raise ValueError("A review session must contain at least one answer")
         score = round(5 * sum(bool(a["satisfied"]) for a in answers) / len(answers))
@@ -264,6 +359,19 @@ class ReviewService:
         stage_id = self.note_repo.fetch_daily_stage(today())
         if stage_id and stage_id.get("status") != "completed":
             answers_for_day = self.note_repo.fetch_daily_stage_answers(stage_id["stage_id"])
+            try:
+                progress_summary = self.llm_chat_client.summarize_session(
+                    "Completed topics from today's spaced-repetition review", answers_for_day,
+                )
+                progress_score = round(
+                    5 * sum(bool(row.get("satisfied")) for row in answers_for_day)
+                    / max(1, len(answers_for_day))
+                )
+                self.note_repo.update_daily_stage_summary(
+                    stage_id["stage_id"], progress_score, progress_summary,
+                )
+            except Exception:
+                logger.exception("Could not refresh partial daily review summary")
             completed_sections = {
                 row["section_id"] for row in self.note_repo.db.fetch_all(
                     """SELECT section_id FROM review_sessions
