@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.service.review_service import ReviewService
+from app.service.obsidian_service import ObsidianService
 from app.repository.note_repository import NoteRepository
 
 router = APIRouter(
@@ -129,9 +130,20 @@ def complete_session(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-@router.get("/refresh", response_model=List[Dict[str, Any]])
-def refresh_review(review_service: ReviewService = Depends(get_review_service)) -> List[Dict[str, Any]]:
-    """
-    Refresh and re-fetch today's review schedule.
-    """
-    return review_service.get_due_reviews_for_today()
+def _refresh_notes_and_review(review_service: ReviewService) -> Dict[str, Any]:
+    """Reconcile the vault and prepare today's persisted question draft."""
+    obsidian_service = ObsidianService(note_repo=review_service.note_repo)
+    indexed = obsidian_service.sync_vault()
+    stage = review_service.prepare_daily_stage()
+    progress = review_service.get_daily_progress_for_today()
+    return {
+        "indexed_or_updated_notes": indexed,
+        "daily_stage": stage,
+        "progress": progress,
+    }
+
+
+@router.post("/refresh", response_model=Dict[str, Any])
+def refresh_review(review_service: ReviewService = Depends(get_review_service)) -> Dict[str, Any]:
+    """Scan all vault notes, update PostgreSQL, and draft today's questions."""
+    return _refresh_notes_and_review(review_service)

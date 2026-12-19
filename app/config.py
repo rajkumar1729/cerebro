@@ -72,7 +72,8 @@ class llm_config(AppBaseSettings):
     mlx_embedding_batch_size: int = 32
     mlx_embedding_max_length: int = 512
     gemini_api_key: str = ""
-    gemini_chat_model: str = "gemini-2.5-flash"
+    gemini_chat_model: str = "gemini-3.8-flash"
+    gemini_embedding_model: str = "gemini-embedding-001"
     llm_provider: str = "ollama"
     mlx_llm_model_path: str = "/Users/raj/AI/models/llm/gemma-4-e2b"
     mlx_llm_max_tokens: int = 768

@@ -31,13 +31,14 @@ See [.env.example](.env.example). The main settings are:
 - `OBSIDIAN_VAULT_PATH`: absolute host path mounted read-only at `/vault`.
 - `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DATABASE`: credentials for the managed PostgreSQL container.
 - `OLLAMA_BASE_URL`, `OLLAMA_CHAT_MODEL`, `EMBEDDING_MODEL`: question generation and embeddings.
-- `EMBEDDING_PROVIDER`: `ollama` by default, or `mlx` for a local Apple Silicon model.
+- `EMBEDDING_PROVIDER`: `ollama` by default, `gemini` for Gemini API embeddings, or `mlx` for a local Apple Silicon model.
 - `MLX_EMBEDDING_MODEL_PATH`: local MLX model directory when `EMBEDDING_PROVIDER=mlx`.
 - `LLM_PROVIDER`: `ollama` by default, `gemini`, or `mlx` for local Gemma inference.
 - `MLX_LLM_MODEL_PATH`: local MLX Gemma model directory when `LLM_PROVIDER=mlx`.
 - `TELEGRAM_BOT_TOKEN`: bot token. `/start` registers a chat for reminders.
 - `TELEGRAM_ALLOWED_USERS`: optional comma-separated Telegram user IDs. Empty means any Telegram user can access the bot.
 - `GEMINI_API_KEY`: required for direct OGG audio evaluation. `GEMINI_CHAT_MODEL` selects its multimodal model.
+- `GEMINI_EMBEDDING_MODEL`: Gemini embedding model, defaulting to `gemini-embedding-001`.
 
 For MLX embeddings on Apple Silicon, install the optional dependency and run Cerebro locally so the model path is available to the Python process:
 

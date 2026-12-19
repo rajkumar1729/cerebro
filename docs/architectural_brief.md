@@ -231,7 +231,7 @@ The aggregate session is considered satisfied only when every answer is satisfie
 | `GET /health` | Lightweight API liveness response. |
 | `GET /docs` | FastAPI's generated Swagger UI. |
 | `GET /review/today` | Sections due on or before today. |
-| `GET /review/refresh` | Re-fetches the same due-section list. |
+| `POST /review/refresh` | Reconciles vault notes and prepares today's persisted question draft. |
 | `POST /review/sessions` | Starts or resumes a persisted daily review session. |
 | `GET /review/sessions/{session_id}` | Returns persisted session progress without exposing answers. |
 | `POST /review/sessions/{session_id}/answers` | Evaluates and stores one answer. |

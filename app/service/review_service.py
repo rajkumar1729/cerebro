@@ -21,8 +21,14 @@ class ReviewService:
         settings = AppSettings().llm
         if llm_chat_client is not None:
             self.llm_chat_client = llm_chat_client
+            logger.info("LLM client injected: %s", type(llm_chat_client).__name__)
         elif settings.llm_provider.lower() == "mlx":
             from app.client.llm.mlx_gemma import MLXGemmaClient
+            logger.info(
+                "Selecting MLX provider | model_path=%s | max_tokens=%s | temperature=%s | top_p=%s",
+                settings.mlx_llm_model_path, settings.mlx_llm_max_tokens,
+                settings.mlx_llm_temperature, settings.mlx_llm_top_p,
+            )
             self.llm_chat_client = MLXGemmaClient(
                 settings.mlx_llm_model_path,
                 max_tokens=settings.mlx_llm_max_tokens,
@@ -31,8 +37,17 @@ class ReviewService:
             )
         elif settings.gemini_api_key and settings.llm_provider.lower() == "gemini":
             from app.client.llm.gemini_client import GeminiAIClient
+            logger.info("Selecting Gemini provider | model=%s | api_key_configured=true", settings.gemini_chat_model)
             self.llm_chat_client = GeminiAIClient()
+        elif settings.llm_provider.lower() == "gemini":
+            raise RuntimeError(
+                "LLM_PROVIDER=gemini but GEMINI_API_KEY is empty. "
+                "Set GEMINI_API_KEY and restart the service."
+            )
         else:
+            if settings.llm_provider.lower() not in {"ollama", ""}:
+                raise RuntimeError(f"Unsupported LLM_PROVIDER={settings.llm_provider!r}")
+            logger.info("Selecting Ollama provider | model=%s | base_url=%s", settings.ollama_chat_model, settings.ollama_base_url)
             self.llm_chat_client = OllamaChatClient()
         self._daily_stop = threading.Event()
         self._daily_thread: threading.Thread | None = None
@@ -91,15 +106,34 @@ class ReviewService:
                     if row.get("score") is not None and row["score"] < 4 and row.get("llm_feedback")
                 )
                 prompt = (
-                    f"Topic: {section['note_title']} / {section['heading']}\n\n"
-                    f"Learning material:\n{section.get('content') or ''}\n\n"
+                    f"Section heading: {section['heading']}\n\n"
+                    f"Section context:\n{section.get('content') or ''}\n\n"
                     f"Prior weak areas:\n{weak or 'None'}"
                 )
-                generated = self.llm_chat_client.generate_question(prompt)
-                questions = [q.model_dump() for q in generated.questions]
-                self._validate_generated_questions(questions, section["section_id"])
-                self.note_repo.lock_daily_stage_questions(
-                    stage["stage_id"], section["section_id"], questions,
+                provider = type(self.llm_chat_client).__name__
+                started = time.monotonic()
+                logger.info(
+                    "Generating questions | provider=%s | stage_id=%s | section_id=%s | prompt_chars=%s",
+                    provider, stage["stage_id"], section["section_id"], len(prompt),
+                )
+                try:
+                    generated = self.llm_chat_client.generate_question(prompt)
+                    questions = [q.model_dump() for q in generated.questions]
+                    self._validate_generated_questions(questions, section["section_id"])
+                    self.note_repo.lock_daily_stage_questions(
+                        stage["stage_id"], section["section_id"], questions,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Question generation failed | provider=%s | stage_id=%s | section_id=%s | elapsed_ms=%s",
+                        provider, stage["stage_id"], section["section_id"],
+                        int((time.monotonic() - started) * 1000),
+                    )
+                    raise
+                logger.info(
+                    "Questions generated | provider=%s | stage_id=%s | section_id=%s | count=%s | elapsed_ms=%s",
+                    provider, stage["stage_id"], section["section_id"], len(questions),
+                    int((time.monotonic() - started) * 1000),
                 )
                 newly_added += 1
             if claimed:

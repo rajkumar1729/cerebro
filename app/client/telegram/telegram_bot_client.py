@@ -17,6 +17,7 @@ from app.client.db.pg_client import PostgreSQLClient
 from app.config import telegram_config
 from app.logging_config import setup_logging
 from app.repository.note_repository import NoteRepository
+from app.service.obsidian_service import ObsidianService
 from app.service.review_service import ReviewService
 
 logger = setup_logging()
@@ -37,6 +38,7 @@ class TelegramClient:
         else:
             self.review_service = review_service
         self.sessions: dict[int, dict[str, Any]] = {}
+        self._refresh_lock = asyncio.Lock()
         self.app: Application = ApplicationBuilder().token(self.config.telegram_bot_token).post_init(self._post_init).build()
         self._register_handlers()
         self._register_jobs()
@@ -44,6 +46,7 @@ class TelegramClient:
     def _register_handlers(self) -> None:
         self.app.add_handler(CommandHandler("start", self.start))
         self.app.add_handler(CommandHandler("topics", self.topics))
+        self.app.add_handler(CommandHandler("refresh", self.refresh))
         self.app.add_handler(CommandHandler("help", self.help_command))
         self.app.add_handler(CallbackQueryHandler(self.handle_topic, pattern=r"^topic_\d+$"))
         self.app.add_handler(CallbackQueryHandler(self.handle_pick, pattern=r"^pick_\d+$"))
@@ -79,6 +82,7 @@ class TelegramClient:
         await application.bot.set_my_commands([
             BotCommand("start", "Start Cerebro"),
             BotCommand("topics", "Review due sections"),
+            BotCommand("refresh", "Sync notes and draft questions"),
             BotCommand("help", "How reviews work"),
         ])
 
@@ -143,8 +147,55 @@ class TelegramClient:
             message, reply_markup=InlineKeyboardMarkup(keyboard) if keyboard else None,
         )
 
+    async def refresh(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Synchronize the complete vault and prepare today's question draft."""
+        if not self._authorized(update):
+            await update.effective_message.reply_text("This bot is not enabled for your account.")
+            return
+
+        if self._refresh_lock.locked():
+            await update.effective_message.reply_text("A refresh is already in progress. Please try /topics shortly.")
+            return
+
+        await update.effective_message.reply_text(
+            "Refreshing your notes and preparing today’s questions…"
+        )
+        async with self._refresh_lock:
+            try:
+                indexed = await asyncio.to_thread(self._refresh_notes_and_questions)
+            except Exception as exc:
+                logger.exception("Telegram refresh failed")
+                await update.effective_message.reply_text(
+                    f"Refresh failed: {exc}\n\nYour existing notes and review data were not deleted."
+                )
+                return
+
+        stage = indexed["stage"]
+        status = stage.get("status", "unknown") if stage else "unknown"
+        total_sections = stage.get("total_sections", 0) if stage else 0
+        await update.effective_message.reply_text(
+            f"Refresh complete. Indexed/updated {indexed['indexed']} note(s).\n"
+            f"Today’s question draft: {total_sections} section(s) ({status}).\n\n"
+            "Use /topics to start reviewing."
+        )
+
+    def _refresh_notes_and_questions(self) -> dict[str, Any]:
+        """Run a full vault reconciliation, then draft today's review questions."""
+        vault_service = ObsidianService(note_repo=self.review_service.note_repo)
+        indexed = vault_service.sync_vault()
+        stage = self.review_service.prepare_daily_stage()
+        return {"indexed": indexed, "stage": stage}
+
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await update.effective_message.reply_text("MCQ/MSQ use buttons. Short answers accept text or voice. Every answer is evaluated and saved; weak sections return tomorrow.")
+        await update.effective_message.reply_text(
+            "Commands:\n"
+            "/start — register and show due topics\n"
+            "/topics — show today’s pending revisions\n"
+            "/refresh — scan all notes, update the database, and draft questions\n"
+            "/help — show this help\n\n"
+            "MCQ/MSQ use buttons. Short answers accept text or voice. "
+            "Every answer is evaluated and saved; weak sections return tomorrow."
+        )
 
     async def handle_topic(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query

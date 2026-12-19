@@ -15,6 +15,7 @@ import frontmatter
 
 from app.client.embedding.mlx_embedder import MLXEmbeddingClient
 from app.client.embedding.ollama_embedder import OllamaEmbeddingClient
+from app.client.embedding.gemini_embedder import GeminiEmbeddingClient
 from app.clock import today
 from app.config import AppSettings
 from app.logging_config import setup_logging
@@ -50,6 +51,7 @@ class ObsidianService:
 
     def __init__(self, note_repo: NoteRepository | None = None, ollama_embedder: Any | None = None):
         self.note_repo = note_repo or NoteRepository()
+        settings = AppSettings().llm
         self.vault_root = Path(AppSettings().watchdog.vault_path).expanduser().resolve()
         self._file_locks: dict[str, threading.RLock] = {}
         self._file_locks_guard = threading.Lock()
@@ -60,15 +62,21 @@ class ObsidianService:
         if ollama_embedder is not None:
             self.ollama_embedder = ollama_embedder
         else:
-            settings = AppSettings().llm
             if settings.embedding_provider.lower() == "mlx":
                 self.ollama_embedder = MLXEmbeddingClient(
                     settings.mlx_embedding_model_path,
                     batch_size=settings.mlx_embedding_batch_size,
                     max_length=settings.mlx_embedding_max_length,
                 )
+            elif settings.embedding_provider.lower() == "gemini":
+                self.ollama_embedder = GeminiEmbeddingClient()
             else:
                 self.ollama_embedder = OllamaEmbeddingClient()
+        logger.info(
+            "Embedding provider selected | provider=%s | model=%s",
+            settings.embedding_provider if ollama_embedder is None else "injected",
+            getattr(self.ollama_embedder, "model", type(self.ollama_embedder).__name__),
+        )
 
     def _canonical_path(self, note_path: Path | str) -> str:
         """Return a stable vault-relative POSIX path for database identity."""

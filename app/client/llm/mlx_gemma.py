@@ -62,6 +62,7 @@ class MLXGemmaClient:
             if self._model is not None and self._processor is not None:
                 return self._model, self._processor, self._config
             if not self.model_path.exists():
+                logger.error("MLX Gemma model path does not exist: %s", self.model_path)
                 raise FileNotFoundError(f"MLX Gemma model not found: {self.model_path}")
             try:
                 from mlx_vlm import load
@@ -72,8 +73,12 @@ class MLXGemmaClient:
                 ) from exc
 
             logger.info("Loading MLX Gemma model from %s", self.model_path)
-            self._model, self._processor = load(str(self.model_path))
-            self._config = load_config(str(self.model_path))
+            try:
+                self._model, self._processor = load(str(self.model_path))
+                self._config = load_config(str(self.model_path))
+            except Exception:
+                logger.exception("MLX Gemma model load failed | model_path=%s", self.model_path)
+                raise
             return self._model, self._processor, self._config
 
     def _format_messages(self, messages: list[dict[str, str]]) -> str:
@@ -124,11 +129,19 @@ class MLXGemmaClient:
         return result.strip()
 
     def generate_question(self, contents: str) -> QuestionList:
-        response = self.chat([
-            {"role": "system", "content": GENERATE_QUESTION_PROMPT},
-            {"role": "user", "content": contents},
-        ], temperature=0.2)
-        return QuestionList.model_validate_json(self._strip_json_fences(response))
+        logger.info("MLX question request started | model_path=%s | prompt_chars=%s", self.model_path, len(contents))
+        try:
+            response = self.chat([
+                {"role": "system", "content": GENERATE_QUESTION_PROMPT},
+                {"role": "user", "content": contents},
+            ], temperature=0.2)
+            cleaned = self._strip_json_fences(response)
+            result = QuestionList.model_validate_json(cleaned)
+            logger.info("MLX question request succeeded | question_count=%s | response_chars=%s", len(result.questions), len(response))
+            return result
+        except Exception:
+            logger.exception("MLX question request failed | model_path=%s | prompt_chars=%s", self.model_path, len(contents))
+            raise
 
     def evaluate_answer(self, question: str, reference_answer: str, user_answer: str) -> AnswerEvaluation:
         prompt = (

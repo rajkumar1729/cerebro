@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from app.client.embedding.ollama_embedder import OllamaEmbeddingClient
 from app.client.embedding.mlx_embedder import MLXEmbeddingClient
+from app.client.embedding.gemini_embedder import GeminiEmbeddingClient
 from app.config import AppSettings
 from app.repository.note_repository import NoteRepository
 
@@ -20,6 +21,8 @@ def search_sections(q: str = Query(min_length=2), limit: int = Query(default=10,
                 batch_size=settings.mlx_embedding_batch_size,
                 max_length=settings.mlx_embedding_max_length,
             )
+        elif settings.embedding_provider.lower() == "gemini":
+            embedder = GeminiEmbeddingClient()
         else:
             embedder = OllamaEmbeddingClient()
         embedding = embedder.get_query_embedding(q)
