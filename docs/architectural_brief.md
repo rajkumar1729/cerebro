@@ -8,7 +8,7 @@ Cerebro indexes an Obsidian vault into section records in PostgreSQL, maintains 
 
 ```mermaid
 flowchart LR
-    Vault[(Obsidian vault<br/>host directory)] -->|read-only bind mount| API[API process<br/>FastAPI + VaultObserver]
+    Vault[(Obsidian vault<br/>host directory)] -->|read-write bind mount| API[API process<br/>FastAPI + VaultObserver + MCP]
     API -->|parse / embed| Embed[Ollama embeddings]
     API -->|schema, notes, sections,<br/>vectors, review data| PG[(Existing PostgreSQL<br/>host:5432)]
     API -->|HTTP| Client[HTTP clients]
@@ -26,21 +26,21 @@ flowchart LR
 
 | Component | What it actually does | What it depends on |
 |---|---|---|
-| API (`python -m app`) | Starts FastAPI, opens a pooled PostgreSQL client, applies the schema migration, starts the recursive vault observer, reconciles existing Markdown files, and serves health, review, and semantic-search routes. | PostgreSQL; mounted vault; Ollama embeddings; host port 8000. |
+| API (`python -m app`) | Starts FastAPI and the mounted Streamable HTTP MCP endpoint, opens a pooled PostgreSQL client, applies the schema migration, starts the recursive vault observer, and reconciles existing Markdown files. | PostgreSQL; mounted writable vault; configured embedding provider; host port 8000. |
 | Vault observer | Uses watchdog's `PollingObserver` to watch the mounted vault recursively. Markdown create/modify/delete callbacks are sent to `ObsidianService`; a move is handled as delete-old/create-new. | API process and readable vault path. Polling interval comes from watcher settings. |
-| Obsidian service | Loads frontmatter, parses section headings (including nested heading paths), embeds section text, inserts/updates note and section rows, removes deleted sections, and deletes a note on file deletion. At API startup, it scans the vault to reconcile pre-existing notes. | Repository and Ollama embedding client. |
+| Obsidian service | Loads frontmatter, parses section headings (including nested heading paths), embeds section text, inserts/updates note and section rows, reads current section content, appends heading-preserving callouts, returns a bounded vault tree, removes deleted sections, and reconciles existing notes at API startup. | Repository and configured embedding client. |
 | PostgreSQL client/repository | Provides connection pooling, schema initialization, CRUD, due-section queries, question/session persistence, similarity ranking, and transactional session completion/SRS updates. | Existing PostgreSQL reachable from the containers. |
 | Embedding client | Calls Ollama's embedding endpoint using the configured embedding model. Document and query text receive the model's document/query prefixes. | Ollama endpoint and model. |
 | Review service | Selects due sections, loads previous weak feedback, generates a question set, evaluates text/voice answers, records answers, asks for a session overview, and invokes the final SRS update. | Repository plus configured Ollama, MLX Gemma, or Gemini client. |
 | Telegram bot | Polls Telegram; registers users; shows due topics; creates review sessions; displays MCQ/MSQ buttons and SAQ answer modes; validates MCQ/MSQ locally; routes text/voice SAQ responses to the evaluation service; sends daily reminders via JobQueue. | Telegram token/API; PostgreSQL; LLM; Gemini key for voice evaluation unless a future audio-capable client is configured. |
 | LLM clients | Ollama handles question generation, text evaluation, and summaries. MLX Gemma handles local text/audio generation and evaluation through `mlx-vlm`. Gemini supports hosted structured generation/evaluation and raw audio input. | Ollama, MLX model files, and/or Gemini credentials according to provider and task. |
-| MCP / Obsidian HTTP clients | Optional client modules in the tree, but not part of the active ingestion path. The current watcher reads the mounted filesystem directly. | Only relevant if separately invoked/integrated. |
+| MCP server | Exposes review, answer submission, semantic search, section reading/annotation, vault-tree, sync, and mastery-progress tools over Streamable HTTP. A local stdio bridge forwards Claude Desktop requests to the same MCP endpoint. | MCP Python SDK; shared application services; optional bearer token when configured. |
 
 ## Container and deployment architecture
 
 `docker-compose.yml` defines one long-running application service:
 
-- `cerebro`: builds the `cerebro:latest` image and runs one container. Its launcher starts the API, waits for `/health`, then starts Telegram polling. Both processes share the container environment. The service mounts `${OBSIDIAN_VAULT_PATH}` at `/vault` read-only, exposes port 8000, and reports API health through `/health`.
+- `cerebro`: builds the `cerebro:latest` image and runs one container. Its launcher starts the API (including MCP), waits for `/health`, then starts Telegram polling. Both processes share the container environment. The service mounts `${OBSIDIAN_VAULT_PATH}` at `/vault` read-write for explicit section callout writes, publishes port 8000 on host loopback by default, and reports API health through `/health`.
 - `postgres`: runs `postgres:16-alpine` with a named `postgres_data` volume. Cerebro depends on the PostgreSQL health check and connects to it at `postgres:5432`. The database is not published to the host by default.
 - Ollama remains external by default at `http://host.docker.internal:11434`. Compose adds the host-gateway mapping for Linux; on other Docker environments `host.docker.internal` is generally provided by Docker Desktop. Gemini is an optional hosted LLM provider and uses `GEMINI_API_KEY`. MLX Gemma is a local Apple Silicon provider and runs outside the Docker image.
 
@@ -61,7 +61,7 @@ flowchart TB
       end
       Telegram[Telegram Bot API]
     end
-    Vault -->|read-only mount /vault| API
+    Vault -->|read-write mount /vault| API
     API --> PG
     Bot --> PG
     API --> Ollama

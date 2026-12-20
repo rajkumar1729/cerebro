@@ -2,79 +2,85 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
+from typing import AsyncIterator
 
 from fastapi import FastAPI
 
-from app.logging_config import setup_logging
-from app.router import review
-from app.router import search
+from app.client.mcp.http_integration import create_cerebro_mcp_integration
 from app.client.watcher.observer import VaultObserver
-from app.service.obsidian_service import ObsidianService
+from app.logging_config import setup_logging
 from app.repository.note_repository import NoteRepository
+from app.router import review, search
+from app.service.obsidian_service import ObsidianService
 from app.service.review_service import ReviewService
 
 logger = setup_logging()
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Initializing PostgreSQL schema on application startup...")
-    repo = NoteRepository()
-    daily_review_service = ReviewService(repo)
-    daily_review_service.start_daily_scheduler()
-    logger.info("PostgreSQL schema initialization complete.")
-
-    logger.info("Starting VaultObserver for automated Obsidian note tracking...")
-    vault_observer = None
-    try:
-        obsidian_service = ObsidianService()
-        if obsidian_service.note_repo.db is not repo.db:
-            obsidian_service.note_repo.db.close()
-        obsidian_service.note_repo = repo
-        vault_observer = VaultObserver(
-            on_created_callback=obsidian_service.handle_note_created,
-            on_modified_callback=obsidian_service.handle_note_modified,
-            on_deleted_callback=obsidian_service.handle_note_deleted,
-            on_moved_callback=obsidian_service.handle_note_moved,
-        )
-        obsidian_service.start_ingestion_worker()
-        vault_observer.start()
-        logger.info("Vault observer started successfully")
-        try:
-            obsidian_service.sync_vault()
-        except Exception as e:
-            logger.exception("Initial vault reconciliation failed: %s", e)
-    except Exception as e:
-        logger.exception("Failed to start required Vault observer: %s", e)
-        if 'obsidian_service' in locals():
-            obsidian_service.stop_ingestion_worker()
-        daily_review_service.stop_daily_scheduler()
-        repo.db.close()
-        raise
-
-    yield
-
-    if vault_observer:
-        logger.info("Stopping Vault observer...")
-        try:
-            vault_observer.stop()
-            logger.info("Vault observer stopped successfully.")
-        except Exception as e:
-            logger.error(f"Error stopping Vault observer: {e}")
-    if 'obsidian_service' in locals():
-        obsidian_service.stop_ingestion_worker()
-    daily_review_service.stop_daily_scheduler()
-    repo.db.close()
-
-
 def create_app() -> FastAPI:
     setup_logging()
+    mcp = create_cerebro_mcp_integration()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        api_host = os.getenv("API_HOST", "127.0.0.1")
+        mcp.validate_api_host(api_host)
+        logger.info("Initializing PostgreSQL schema on application startup...")
+        repo = NoteRepository()
+        review_service = ReviewService(repo)
+        obsidian_service: ObsidianService | None = None
+        vault_observer: VaultObserver | None = None
+        try:
+            obsidian_service = ObsidianService(note_repo=repo)
+            mcp.set_services(repo, review_service, obsidian_service)
+            app.state.note_repo = repo
+            app.state.review_service = review_service
+            app.state.obsidian_service = obsidian_service
+
+            obsidian_service.start_ingestion_worker()
+            logger.info("Starting VaultObserver for automated Obsidian note tracking...")
+            vault_observer = VaultObserver(
+                on_created_callback=obsidian_service.handle_note_created,
+                on_modified_callback=obsidian_service.handle_note_modified,
+                on_deleted_callback=obsidian_service.handle_note_deleted,
+                on_moved_callback=obsidian_service.handle_note_moved,
+            )
+            vault_observer.start()
+            logger.info("Vault observer started successfully")
+            try:
+                obsidian_service.sync_vault()
+            except Exception:
+                logger.exception("Initial vault reconciliation failed")
+
+            review_service.start_daily_scheduler()
+            logger.info("PostgreSQL schema initialization complete.")
+
+            async with mcp.lifespan():
+                yield
+        except Exception:
+            logger.exception("Application startup or runtime failed")
+            raise
+        finally:
+            mcp.clear_services()
+            if vault_observer:
+                logger.info("Stopping Vault observer...")
+                try:
+                    vault_observer.stop()
+                    logger.info("Vault observer stopped successfully.")
+                except Exception:
+                    logger.exception("Error stopping Vault observer")
+            if obsidian_service:
+                obsidian_service.stop_ingestion_worker()
+            review_service.stop_daily_scheduler()
+            repo.db.close()
+
     app = FastAPI(
         title="Cerebro API",
         version="0.1.0",
         description=(
-            "PostgreSQL + Obsidian + Ollama endpoints for active-recall review. "
+            "PostgreSQL + Obsidian + configured LLM endpoints for active-recall review. "
             "Use /docs for Swagger UI."
         ),
         lifespan=lifespan,
@@ -93,8 +99,9 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["health"])
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "cerebro-api"}
+        return {"status": "ok", "service": "cerebro"}
 
+    mcp.install(app)
     return app
 
 
@@ -102,11 +109,10 @@ app = create_app()
 
 
 def main() -> None:
-    import os
+    host = os.getenv("API_HOST", "127.0.0.1")
+    port = int(os.getenv("API_PORT", "8000"))
     import uvicorn
 
-    host = os.getenv("API_HOST", "0.0.0.0")
-    port = int(os.getenv("API_PORT", "8000"))
     uvicorn.run("app.main:app", host=host, port=port, reload=False)
 
 

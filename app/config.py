@@ -88,6 +88,13 @@ class Obsidian_http_config(AppBaseSettings):
     obsidian_http_token: str = ""
     obsidian_http_verify_tls: bool = False
 
+class mcp_config(AppBaseSettings):
+    """Configuration for Cerebro's MCP server and local stdio bridge."""
+
+    mcp_auth_token: str = ""
+    mcp_http_path: str = "/mcp"
+    mcp_http_url: str = "http://127.0.0.1:8000/mcp"
+
 class postgres_config(AppBaseSettings):
     """Configuration for the PostgreSQL database."""
 
@@ -152,5 +159,6 @@ class AppSettings:
         self.telegram = telegram_config()
         self.llm = llm_config()
         self.obsidian_http = Obsidian_http_config()
+        self.mcp = mcp_config()
         self.postgres = postgres_config()
         self.cerebro = CerebroConfig()

@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import difflib
+import os
 import re
+import stat
 import threading
 import time
+import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -44,6 +47,8 @@ class ParsedSection:
     content_hash: str
     heading_depth: int
     source_order: int
+    content_start: int = 0
+    content_end: int = 0
 
 
 class ObsidianService:
@@ -232,7 +237,9 @@ class ObsidianService:
 
         if not matches:
             body = content.strip()
-            return [ParsedSection("Overview", body, self._section_content_hash(body), 0, 0)]
+            return [ParsedSection(
+                "Overview", body, self._section_content_hash(body), 0, 0, 0, len(content),
+            )]
 
         sections: list[ParsedSection] = []
         used_headings: set[str] = set()
@@ -240,6 +247,7 @@ class ObsidianService:
         if intro_content:
             sections.append(ParsedSection(
                 "Overview", intro_content, self._section_content_hash(intro_content), 0, 0,
+                0, matches[0][0],
             ))
             used_headings.add("Overview")
 
@@ -258,12 +266,201 @@ class ObsidianService:
             used_headings.add(heading_title)
             sections.append(ParsedSection(
                 heading_title, body, self._section_content_hash(body), level, len(sections),
+                heading_end, end_pos,
             ))
         return sections
+
+    def get_vault_tree(self, relative_path: str = "", max_depth: int = 3) -> dict:
+        """Return a bounded tree of visible folders and Markdown notes."""
+        if not 0 <= max_depth <= 8:
+            raise ValueError("max_depth must be between 0 and 8")
+
+        root = self._resolve_path(relative_path or ".")
+        try:
+            relative_root = root.relative_to(self.vault_root)
+        except ValueError as exc:
+            raise ValueError("Requested path is outside the configured vault") from exc
+        if any(part.startswith(".") for part in relative_root.parts):
+            raise ValueError("Hidden vault paths are not available")
+        if not root.is_dir():
+            raise NotADirectoryError(f"Vault folder not found: {relative_path or '.'}")
+
+        entries_seen = 0
+        truncated = False
+
+        def build(folder: Path, depth: int) -> list[dict]:
+            nonlocal entries_seen, truncated
+            children: list[dict] = []
+            try:
+                entries = sorted(
+                    folder.iterdir(),
+                    key=lambda entry: (not entry.is_dir(), entry.name.casefold()),
+                )
+            except OSError as exc:
+                raise RuntimeError(f"Could not read vault folder: {folder}") from exc
+
+            for entry in entries:
+                if entry.name.startswith(".") or entry.is_symlink():
+                    continue
+                is_folder = entry.is_dir()
+                if not is_folder and (not entry.is_file() or entry.suffix.lower() != ".md"):
+                    continue
+                if entries_seen >= 1000:
+                    truncated = True
+                    break
+                entries_seen += 1
+                relative_entry = entry.relative_to(self.vault_root).as_posix()
+                child = {
+                    "name": entry.name,
+                    "path": relative_entry,
+                    "type": "folder" if is_folder else "note",
+                }
+                if is_folder:
+                    if depth < max_depth:
+                        child["children"] = build(entry, depth + 1)
+                    else:
+                        child["children"] = []
+                        try:
+                            truncated = truncated or any(
+                                not item.name.startswith(".")
+                                and not item.is_symlink()
+                                and (item.is_dir() or (item.is_file() and item.suffix.lower() == ".md"))
+                                for item in entry.iterdir()
+                            )
+                        except OSError as exc:
+                            raise RuntimeError(f"Could not read vault folder: {entry}") from exc
+                children.append(child)
+            return children
+
+        return {
+            "path": relative_root.as_posix() if relative_root.parts else ".",
+            "max_depth": max_depth,
+            "truncated": truncated,
+            "entries": build(root, 0),
+        }
+
+    def add_section_note(self, section_id: int, note_text: str) -> dict:
+        """Append a blockquote callout to a section without changing its headings."""
+        if not note_text.strip():
+            raise ValueError("note_text must not be empty")
+        section = self.note_repo.fetch_section(section_id)
+        if section is None:
+            raise ValueError(f"Section {section_id} not found")
+
+        path = self._resolve_path(section["file_path"])
+        canonical_path = self._canonical_path(path)
+        lock = self._lock_for(canonical_path)
+        with lock:
+            if not path.is_file():
+                raise FileNotFoundError(f"Markdown note not found: {section['file_path']}")
+            snapshot = self._read_snapshot(path)
+            try:
+                source = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"Note is not valid UTF-8: {section['file_path']}") from exc
+            if hashlib.sha256(source.encode("utf-8")).hexdigest() != snapshot.source_hash:
+                raise RuntimeError(f"Note changed while preparing section note: {section['file_path']}")
+            matches = [item for item in snapshot.sections if item.heading == section["heading"]]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Could not uniquely locate section {section_id} in {section['file_path']}"
+                )
+            parsed_section = matches[0]
+            body_start = source.rfind(snapshot.content) if snapshot.content else len(source)
+            if body_start < 0:
+                raise RuntimeError(f"Could not locate Markdown body in {section['file_path']}")
+            if snapshot.content and source[body_start:body_start + len(snapshot.content)] != snapshot.content:
+                raise RuntimeError(f"Markdown body changed while preparing section note: {section['file_path']}")
+
+            insertion = body_start + parsed_section.content_end
+            newline = "\r\n" if "\r\n" in source else "\n"
+            note_lines = note_text.strip().splitlines()
+            quoted_note = newline.join(f"> {line}" if line else ">" for line in note_lines)
+            callout = f"> [!note] Cerebro note{newline}{quoted_note}"
+            before, after = source[:insertion], source[insertion:]
+            separator = "" if before.endswith(newline * 2) else (
+                newline if before.endswith(newline) else newline * 2
+            )
+            suffix = "" if after.startswith(newline) else newline
+            updated = before + separator + callout + suffix + after
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{path.name}.", suffix=".tmp", dir=path.parent,
+            )
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as temporary_file:
+                    temporary_file.write(updated)
+                    temporary_file.flush()
+                    os.fsync(temporary_file.fileno())
+                os.chmod(temporary_name, stat.S_IMODE(path.stat().st_mode))
+                if hashlib.sha256(path.read_bytes()).hexdigest() != snapshot.source_hash:
+                    raise RuntimeError(f"Note changed during section-note write: {section['file_path']}")
+                os.replace(temporary_name, path)
+            except Exception:
+                if os.path.exists(temporary_name):
+                    os.unlink(temporary_name)
+                raise
+
+        self.handle_note_modified(path)
+        return {
+            "section_id": section_id,
+            "file_path": canonical_path,
+            "heading": section["heading"],
+            "note_added": True,
+            "indexing_queued": True,
+        }
 
     def _parse_sections(self, content: str) -> dict[str, str]:
         """Compatibility view of parsed sections for callers that only need text."""
         return {section.heading: section.content for section in self._parse_section_records(content)}
+
+    def get_section_content(self, section_id: int) -> dict:
+        """Read a section's current Markdown content from its source note."""
+        section = self.note_repo.fetch_section(section_id)
+        if section is None:
+            raise ValueError(f"Section {section_id} not found")
+        snapshot = self._read_snapshot(section["file_path"])
+        matches = [item for item in snapshot.sections if item.heading == section["heading"]]
+        if len(matches) != 1:
+            raise ValueError(
+                f"Could not uniquely locate section {section_id} in {section['file_path']}"
+            )
+        return {
+            "section_id": section_id,
+            "note_title": section["note_title"],
+            "file_path": snapshot.canonical_path,
+            "heading": section["heading"],
+            "content": matches[0].content,
+            "heading_depth": matches[0].heading_depth,
+            "review_stage": section["review_stage"],
+            "mastery_score": section["mastery_score"],
+            "next_review_date": section["next_review_date"],
+            "review_count": section["review_count"],
+        }
+
+    def get_note_sections(self, relative_path: str) -> dict:
+        """List active indexed sections for a vault-relative Markdown note."""
+        canonical_path = self._canonical_path(relative_path)
+        note = self.note_repo.fetch_note_by_file_path(canonical_path)
+        if note is None or note.id is None or note.status != "active":
+            raise ValueError(f"Active indexed note not found: {canonical_path}")
+        sections = self.note_repo.fetch_sections_by_note_id(note.id)
+        return {
+            "file_path": canonical_path,
+            "note_title": note.title,
+            "sections": [
+                {
+                    "section_id": section.section_id,
+                    "heading": section.heading,
+                    "heading_depth": section.heading_depth,
+                    "review_stage": section.review_stage,
+                    "mastery_score": section.mastery_score,
+                    "next_review_date": section.next_review_date,
+                    "review_count": section.review_count,
+                }
+                for section in sections
+                if section.status == "active"
+            ],
+        }
 
     def _match_sections(
         self,

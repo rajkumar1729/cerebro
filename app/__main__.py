@@ -1,7 +1,11 @@
 """Allow running as: python -m app"""
 
 import logging
+import os
 import sys
+
+if len(sys.argv) > 1 and sys.argv[1] == "mcp-stdio":
+    os.environ["CEREBRO_MCP_STDIO"] = "1"
 
 # Initialize logging early
 from .logging_config import setup_logging
@@ -9,7 +13,12 @@ from .logging_config import setup_logging
 # Setup logging for CLI/watcher modes
 setup_logging()
 
-if len(sys.argv) > 1 and sys.argv[1] == "telegram":
+if len(sys.argv) > 1 and sys.argv[1] == "mcp-stdio":
+    logger = logging.getLogger("cerebro")
+    logger.info("Launching local MCP stdio bridge")
+    sys.argv.pop(1)
+    from app.client.mcp.stdio_bridge import main
+elif len(sys.argv) > 1 and sys.argv[1] == "telegram":
     # Telegram bot mode
     logger = logging.getLogger("cerebro")
     logger.info("Launching Telegram bot mode")

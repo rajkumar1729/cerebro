@@ -660,6 +660,38 @@ class NoteRepository:
             WHERE s.section_id=%s AND s.status='active' AND n.status='active'""", (section_id,)
         )
 
+    def fetch_overall_progress(self, review_date: date | None = None) -> dict:
+        """Return active-note, section-stage, and review scheduling counts."""
+        target_date = review_date or today()
+        totals = self.db.fetch_one(
+            """SELECT
+                (SELECT COUNT(*) FROM notes WHERE status='active') AS active_notes,
+                COUNT(*) AS active_sections,
+                COUNT(*) FILTER (WHERE s.next_review_date <= %s) AS due_sections,
+                COUNT(*) FILTER (WHERE s.next_review_date < %s) AS overdue_sections,
+                COUNT(*) FILTER (WHERE s.review_stage='master') AS mastered_sections,
+                (SELECT COUNT(*) FROM review_sessions WHERE completed_at IS NOT NULL)
+                    AS completed_sessions,
+                (SELECT COUNT(*) FROM review_history) AS review_count
+            FROM note_sections s
+            JOIN notes n ON n.note_id=s.note_id
+            WHERE s.status='active' AND n.status='active'""",
+            (target_date, target_date),
+        )
+        stage_rows = self.db.fetch_all(
+            """SELECT s.review_stage, COUNT(*) AS topic_count
+            FROM note_sections s
+            JOIN notes n ON n.note_id=s.note_id
+            WHERE s.status='active' AND n.status='active'
+            GROUP BY s.review_stage"""
+        )
+        stages = {row["review_stage"]: row["topic_count"] for row in stage_rows}
+        return {
+            **dict(totals or {}),
+            "review_date": target_date.isoformat(),
+            "topics_by_stage": stages,
+        }
+
     def search_similar_sections(self, query_embedding: list[float], limit: int = 10) -> list[dict]:
         """Rank stored section vectors by cosine similarity."""
         import math

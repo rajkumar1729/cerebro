@@ -20,15 +20,52 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
-Compose builds the `cerebro:latest` image and runs it with a `postgres:16-alpine` database container. PostgreSQL is initialized before Cerebro starts, and its data persists in the `postgres_data` volume. Inside the Cerebro container, the API starts first and the Telegram bot starts after the API is healthy. The API listens on `http://localhost:8000`; its health endpoint is `/health` and API docs are at `/docs`. The Telegram bot uses long polling and needs no inbound port. Stop Cerebro with `docker compose down`.
+Compose builds the `cerebro:latest` image and runs it with a `postgres:16-alpine` database container. PostgreSQL is initialized before Cerebro starts, and its data persists in the `postgres_data` volume. Inside the Cerebro container, the API starts first and the Telegram bot starts after the API is healthy. The API listens on `http://localhost:8000`; its health endpoint is `/health`, API docs are at `/docs`, and the Streamable HTTP MCP endpoint is `/mcp`. The MCP server starts with the API. The Telegram bot uses long polling and needs no inbound port. Stop Cerebro with `docker compose down`.
 
 Set `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DATABASE` for the managed PostgreSQL container. Set `OLLAMA_BASE_URL` to an Ollama endpoint reachable from the containers, and ensure the configured chat and embedding models are available there. PostgreSQL is internal to the Compose network and is not published to the host by default.
+
+The vault mount is read-write so the MCP section-note tool can append an Obsidian callout. The Docker host port is bound to `127.0.0.1` by default. Generate an MCP token with `openssl rand -hex 32` and set `MCP_AUTH_TOKEN` in `.env`; it is required because the API binds to all interfaces inside the container. Do not commit the token or put it in a shared configuration file.
+
+## MCP tools
+
+Cerebro exposes its existing review flow over Streamable HTTP at `/mcp` and through a local stdio bridge (`python -m app mcp-stdio`) for clients such as Claude Desktop. Tools include:
+
+- Review: `get_today_topics`, `get_today_questions`, `get_review_status`, `start_review_session`, `get_review_session`, `submit_answer`, and `complete_review_session`.
+- Vault: `get_vault_tree` lists visible Markdown notes by folder, `get_note_sections` lists a note's indexed section IDs, `get_section` fetches current source content, `search_sections` searches indexed content, and `sync_vault` reconciles the index.
+- Notes: `add_section_note` appends a blockquote callout inside a selected section. It preserves the existing text and heading hierarchy; it does not add a Markdown heading.
+- Progress: `get_overall_progress` and `get_stage_progress` report due counts and topics at each mastery stage. “Mastered” means the section is at the `master` stage.
+
+Question-listing tools hide correct answers and explanations. The section-note tool is the only note-file write operation; its template is a simple built-in Markdown callout, so no Jinja dependency is required.
+
+For Gemini CLI, configure the local HTTP endpoint in its `settings.json` MCP server list using `httpUrl: "http://127.0.0.1:8000/mcp"` and, when `MCP_AUTH_TOKEN` is set, the `Authorization: Bearer <token>` header. For Claude Desktop, add a local stdio server configuration like:
+
+```json
+{
+  "mcpServers": {
+    "cerebro": {
+      "command": "/absolute/path/to/cerebro/.venv/bin/python",
+      "args": ["-m", "app", "mcp-stdio"],
+      "cwd": "/absolute/path/to/cerebro",
+      "env": {
+        "MCP_HTTP_URL": "http://127.0.0.1:8000/mcp",
+        "MCP_AUTH_TOKEN": "the-same-token-as-the-server"
+      }
+    }
+  }
+}
+```
+
+Omit `MCP_AUTH_TOKEN` from the client environment when the local server does not require one. Store configuration files containing tokens securely. Restart the client after editing its MCP configuration.
+
+ChatGPT web custom MCP connections require a remotely reachable HTTPS endpoint or supported secure tunnel; a local-only Cerebro endpoint is not directly reachable from ChatGPT's cloud.
 
 ## Configuration
 
 See [.env.example](.env.example). The main settings are:
 
-- `OBSIDIAN_VAULT_PATH`: absolute host path mounted read-only at `/vault`.
+- `OBSIDIAN_VAULT_PATH`: absolute host path mounted read-write at `/vault` for explicit MCP callout writes.
+- `MCP_AUTH_TOKEN`: shared bearer token required when the API host is not loopback; generate with `openssl rand -hex 32`.
+- `MCP_HTTP_PATH`, `MCP_HTTP_URL`: MCP HTTP mount path and local endpoint used by the stdio bridge.
 - `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DATABASE`: credentials for the managed PostgreSQL container.
 - `OLLAMA_BASE_URL`, `OLLAMA_CHAT_MODEL`, `EMBEDDING_MODEL`: question generation and embeddings.
 - `EMBEDDING_PROVIDER`: `ollama` by default, `gemini` for Gemini API embeddings, or `mlx` for a local Apple Silicon model.
