@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import os
+import re
 from zoneinfo import ZoneInfo
 from typing import Any
 
@@ -135,14 +136,26 @@ class TelegramClient:
         if not due and not completed:
             await update.effective_message.reply_text("Nothing is due today. Nice work.")
             return
-        keyboard = [[InlineKeyboardButton(
-            f"{row['note_title']} · {row['heading']}", callback_data=f"topic_{row['section_id']}"
-        )] for row in due]
-        message = "Choose a pending section:"
-        if completed:
-            message += "\n\n✅ Completed today:\n" + "\n".join(
-                f"• {row['note_title']} · {row['heading']}" for row in completed
+        complete_count = len(completed)
+        if due:
+            message = (
+                "TODAY'S REVIEW\n"
+                f"{complete_count} of {len(sections)} sections complete · {len(due)} remaining"
             )
+        else:
+            message = "TODAY'S REVIEW\nAll due sections are complete for today."
+        keyboard = []
+        for row in due:
+            label = row["heading"]
+            remaining = row.get("remaining_count", 0)
+            if remaining:
+                label += f" · {remaining} questions left"
+            keyboard.append([InlineKeyboardButton(
+                self._truncate_button_label(label),
+                callback_data=f"topic_{row['section_id']}",
+            )])
+        if keyboard:
+            message += "\n\nChoose a section to begin:"
         await update.effective_message.reply_text(
             message, reply_markup=InlineKeyboardMarkup(keyboard) if keyboard else None,
         )
@@ -230,25 +243,124 @@ class TelegramClient:
             await self._finish(target, user_id, edit)
             return
         q = session["questions"][idx]
-        body = f"{session['section']['note_title']} · {session['section']['heading']}\nQuestion {idx + 1}/{len(session['questions'])}\n\n{q['question']}"
-        keyboard: list[list[InlineKeyboardButton]] = []
-        if q["type"] in ("mcq", "msq"):
-            selected = session["selected"]
-            for n, option in enumerate(q["options"]):
-                marker = "☑" if n in selected else "□"
-                keyboard.append([InlineKeyboardButton(f"{marker} {option}", callback_data=f"pick_{n}")])
-            keyboard.append([InlineKeyboardButton("Submit", callback_data="submit")])
+        question_type = q["type"]
+        if question_type == "mcq":
+            instruction = "Choose one option, then check your answer."
+            type_label = "Single choice"
+        elif question_type == "msq":
+            instruction = "Select all that apply, then check your answer."
+            type_label = "Multiple select"
         else:
-            keyboard.extend([[
-                InlineKeyboardButton("Answer by text", callback_data="mode_text"),
-                InlineKeyboardButton("Answer by voice", callback_data="mode_voice"),
-            ]])
+            instruction = "Answer in your own words."
+            type_label = "Short answer"
+
+        body = (
+            "TODAY'S REVIEW\n"
+            f"{session['section']['heading']}\n"
+            f"Question {idx + 1} of {len(session['questions'])} · {type_label}\n\n"
+            f"{q['question']}"
+        )
+        keyboard: list[list[InlineKeyboardButton]] = []
+        if question_type in ("mcq", "msq"):
+            selected = session["selected"]
+            labels = [
+                self._option_button_label(n, option, n in selected)
+                for n, option in enumerate(q["options"])
+            ]
+            if any(truncated for _, truncated in labels):
+                body += "\n\nOptions:\n" + "\n".join(
+                    f"{self._option_label(n)}. {option}"
+                    for n, option in enumerate(q["options"])
+                )
+            selected_labels = ", ".join(
+                self._option_label(n) for n in sorted(selected)
+            ) or "none"
+            body += f"\n\n{instruction}\nSelected: {selected_labels}"
+
+            for n, (label, _) in enumerate(labels):
+                keyboard.append([InlineKeyboardButton(label, callback_data=f"pick_{n}")])
+            keyboard.append([InlineKeyboardButton(
+                f"Check answer · {len(selected)} selected",
+                callback_data="submit",
+            )])
+        else:
+            body += f"\n\n{instruction}"
+            keyboard.append([
+                InlineKeyboardButton("Type an answer", callback_data="mode_text"),
+                InlineKeyboardButton("Send a voice answer", callback_data="mode_voice"),
+            ])
         markup = InlineKeyboardMarkup(keyboard)
         if edit and hasattr(target, "edit_message_text"):
             await target.edit_message_text(body, reply_markup=markup)
         else:
             message = target.message if hasattr(target, "message") else target
             await message.reply_text(body, reply_markup=markup)
+
+    @staticmethod
+    def _option_label(index: int) -> str:
+        return chr(ord("A") + index) if index < 26 else f"Option {index + 1}"
+
+    @classmethod
+    def _option_button_label(cls, index: int, option: str, selected: bool) -> tuple[str, bool]:
+        prefix = f"[x] " if selected else "[ ] "
+        label = f"{prefix}{cls._option_label(index)}. {option}"
+        if len(label) <= 64:
+            return label, False
+        return f"{label[:61]}...", True
+
+    @staticmethod
+    def _truncate_button_label(label: str) -> str:
+        return label if len(label) <= 64 else f"{label[:61]}..."
+
+    @staticmethod
+    def _format_markdown_text(text: str) -> str:
+        lines = []
+        in_code_block = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_code_block = not in_code_block
+                continue
+            if in_code_block:
+                lines.append(f"    {line.strip()}")
+                continue
+            if not stripped:
+                lines.append("")
+                continue
+            if re.fullmatch(r"(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})", stripped):
+                lines.append("")
+                continue
+
+            heading = re.match(r"^\s{0,3}#{1,6}\s+(.*)$", line)
+            if heading:
+                line = heading.group(1)
+            else:
+                bullet = re.match(r"^(\s*)[*+-]\s+(.*)$", line)
+                numbered = re.match(r"^(\s*\d+[.)])\s+(.*)$", line)
+                if bullet:
+                    line = f"{bullet.group(1)}• {bullet.group(2)}"
+                elif numbered:
+                    line = f"{numbered.group(1)} {numbered.group(2)}"
+                else:
+                    line = re.sub(r"^\s{0,3}>\s?", "│ ", line)
+
+            line = re.sub(r"`([^`\n]+)`", r"\1", line)
+            line = re.sub(
+                r"\*\*(.+?)\*\*|__(.+?)__",
+                lambda match: match.group(1) or match.group(2),
+                line,
+            )
+            line = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", line)
+            line = re.sub(r"(?<![\w])_([^_\n]+)_(?![\w])", r"\1", line)
+            line = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", line)
+            lines.append(line.rstrip())
+
+        formatted = []
+        for line in lines:
+            if not line and (not formatted or not formatted[-1]):
+                continue
+            formatted.append(line)
+        return "\n".join(formatted).strip()
 
     async def handle_pick(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -273,12 +385,14 @@ class TelegramClient:
         session = self.sessions.get(update.effective_user.id)
         if not session:
             await query.answer("Session expired. Use /topics.")
+            await query.edit_message_text("Session expired. Use /topics.")
             return
         q = session["questions"][session["index"]]
         selected = session["selected"]
         if not selected:
             await query.answer("Select at least one option first.", show_alert=True)
             return
+        await query.answer()
         selected_text = [q["options"][i] for i in sorted(selected)]
         expected = q["answer"] if isinstance(q["answer"], list) else [q["answer"]]
         correct = set(selected_text) == set(expected)
@@ -341,7 +455,14 @@ class TelegramClient:
         session["waiting_for"] = None
         session["selected"] = set()
         message = target.message if hasattr(target, "message") else target
-        await message.reply_text(("✅ Satisfied" if result["satisfied"] else "↩ Review tomorrow") + f"\n{result.get('feedback', '')}\n\nPress Next when ready.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Next", callback_data="next")]]))
+        outcome = "Good answer" if result["satisfied"] else "Keep practicing"
+        feedback = self._format_markdown_text(result.get("feedback", ""))
+        await message.reply_text(
+            f"{outcome}\n{feedback}\n\nContinue when ready.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("Next question", callback_data="next")
+            ]]),
+        )
 
     async def handle_next(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -366,7 +487,8 @@ class TelegramClient:
             message = f"Session answers are saved, but final scheduling failed: {exc}"
         else:
             schedule = "advanced to the next interval" if result["satisfied"] else "scheduled for tomorrow"
-            message = f"Review complete · {schedule}\n\n{result['overview']}"
+            overview = self._format_markdown_text(result["overview"])
+            message = f"Review complete · {schedule}\n\n{overview}"
         self.sessions.pop(user_id, None)
         if edit and hasattr(target, "edit_message_text"):
             await target.edit_message_text(message)
