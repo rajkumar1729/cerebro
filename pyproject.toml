@@ -18,14 +18,16 @@ dependencies = [
     "ollama>=0.4,<1",
     "python-telegram-bot[job-queue]>=21,<23",
     "google-genai>=1,<2",
+    "mcp>=1.9,<2",
 ]
 
 [project.optional-dependencies]
-test = []
+test = ["pytest>=8.0.0"]
+mlx = ["mlx-embeddings>=0.0.3", "mlx-vlm>=0.4.3"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["test"]
 pythonpath = ["."]

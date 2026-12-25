@@ -39,8 +39,15 @@ class SEQ(BaseModel):
     """Short Answer / Subjective Essay Question."""
     type: Literal["seq"] = "seq"
     question: str = Field(..., description="Question prompt text")
+    options: List[str] = Field(default_factory=list, description="Always empty for subjective questions")
     answer: str = Field(..., description="Expected correct answer / key concepts")
     explanation: str = Field(..., description="Detailed explanation or scoring guide")
+
+    @model_validator(mode="after")
+    def validate_options(self) -> "SEQ":
+        if self.options:
+            raise ValueError("SEQ questions must have empty options")
+        return self
 
 
 # Discriminated union based on 'type' field for automated deserialization
@@ -57,4 +64,13 @@ class QuestionList(BaseModel):
     def questions(self) -> List[QuestionType]:
         """Flattened list of all generated questions."""
         return [*self.mcq, *self.msq, *self.seq]
+
+
+class AnswerEvaluation(BaseModel):
+    satisfied: bool
+    score: int = 5
+    strengths: List[str] = Field(default_factory=list)
+    weaknesses: List[str] = Field(default_factory=list)
+    feedback: str
+    transcription: str | None = None
 

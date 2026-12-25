@@ -64,6 +64,7 @@ class Note(BaseModel):
     created_at: str | datetime = Field(..., description="The timestamp when the note was created.")
     updated_at: str | datetime = Field(..., description="The timestamp when the note was last updated.")
     status: STATUS = Field(default="active", description="The status of the note (e.g., active, archived).")
+    source_hash: str | None = Field(None, description="SHA-256 hash of the indexed source file.")
 
     @field_validator("title", mode="before")
     @classmethod
@@ -94,9 +95,14 @@ class NoteSection(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     section_id: int | None = Field(None, description="The unique identifier for the note section.")
+    section_uid: str | None = Field(None, description="Stable identity for the section across heading changes.")
     note_id: int = Field(..., description="The identifier of the note associated with this section.")
     heading: str = Field(..., description="The heading title of the subtopic section.")
     content: str | None = Field(None, description="The content of the subtopic section.")
+    content_hash: str | None = Field(None, description="Hash of normalized section content, excluding the heading.")
+    heading_depth: int = Field(default=0, description="Markdown heading depth for the section.")
+    source_order: int = Field(default=0, description="Section order in the source note.")
+    status: Literal["active", "removed"] = Field(default="active")
     review_stage: MasteryStage = Field(default=MasteryStage.NOVICE, description="The current review stage of the section.")
     mastery_score: float = Field(default=MasteryStage.NOVICE.stage_weight, description="The mastery score of the section.")
     next_review_date: str | date = Field(..., description="The date when the section is next scheduled for review.")

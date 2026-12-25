@@ -180,20 +180,26 @@ Telegram supports more than plain text — use these to build a proper chat UI e
 
 ### Inline Keyboard Buttons
 
+For topic and question flows, keep the message text responsible for context and instructions, and make each choice a direct button. Put one answer per row so long labels remain easy to scan and tap. When a choice changes, edit the same message to show the updated selection and the next action; acknowledge each callback promptly with `query.answer()`.
+
+Telegram limits inline button labels to 64 characters. Keep short labels readable, and include the full option text in the message when a label must be shortened. Keep callback data compact; use it as an identifier rather than putting the option text in it.
+
 ```python
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 keyboard = InlineKeyboardMarkup([
-    [
-        InlineKeyboardButton("📚 Review", callback_data="review"),
-        InlineKeyboardButton("📝 Add Note", callback_data="add_note"),
-    ],
-    [
-        InlineKeyboardButton("📊 Stats", callback_data="stats"),
-    ],
+    [InlineKeyboardButton("[ ] A. Option text", callback_data="pick_0")],
+    [InlineKeyboardButton("[ ] B. Another option", callback_data="pick_1")],
+    [InlineKeyboardButton("Check answer · 0 selected", callback_data="submit")],
 ])
 
-await update.message.reply_text("What do you want to do?", reply_markup=keyboard)
+await update.effective_message.reply_text(
+    "TODAY'S REVIEW\n"
+    "Learning Notes · Core Ideas\n"
+    "Question 1 of 3 · Single choice\n\n"
+    "Choose one option, then check your answer.",
+    reply_markup=keyboard,
+)
 ```
 
 ### Handle Button Presses
@@ -204,7 +210,7 @@ from telegram.ext import CallbackQueryHandler
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()  # Acknowledge the press
+    await query.answer()
 
     if query.data == "review":
         await query.edit_message_text("Starting review session...")
@@ -216,6 +222,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 app.add_handler(CallbackQueryHandler(button_handler))
 ```
+
+Use Telegram polls when you want Telegram to manage a public poll or a simple quiz. For a review flow that needs per-user evaluation, multiple correct answers, or text/voice follow-ups, inline keyboards keep the interaction and answer handling in one consistent flow. See the [InlineKeyboardMarkup](https://core.telegram.org/bots/api#inlinekeyboardmarkup), [InlineKeyboardButton](https://core.telegram.org/bots/api#inlinekeyboardbutton), and [sendPoll](https://core.telegram.org/bots/api#sendpoll) Bot API references.
 
 ### Formatted Messages
 

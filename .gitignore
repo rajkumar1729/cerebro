@@ -19,4 +19,9 @@ data/
 # tests
 *.ipynb
 test/
+!test/
+test/*
+!test/test_cerebro_mcp_server.py
+!test/test_obsidian_mcp_tools.py
+!test/test_telegram_question_display.py
 scripts/

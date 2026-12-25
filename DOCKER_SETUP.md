@@ -1,6 +1,6 @@
 # Docker deployment
 
-Cerebro expects an existing PostgreSQL server on the Docker host, published on port 5432. Compose does not create or manage that database container. Create a database and user for Cerebro, then grant that user permission to create and alter the application tables.
+Cerebro runs PostgreSQL as a managed Compose service. Database files are persisted in the named `postgres_data` volume, and Cerebro waits for PostgreSQL's health check before starting.
 
 1. Copy `.env.example` to `.env`.
 2. Set `OBSIDIAN_VAULT_PATH` to the absolute host path of the vault.
@@ -8,7 +8,7 @@ Cerebro expects an existing PostgreSQL server on the Docker host, published on p
 4. Ensure Ollama is reachable at `OLLAMA_BASE_URL` and has the configured chat and embedding models.
 5. Start Cerebro with `docker compose up --build -d`.
 
-Compose builds one `cerebro:latest` image and runs one `cerebro` container. The container starts the API, waits for its health endpoint, then starts Telegram polling. Both processes share the same environment and PostgreSQL connection settings. The API initializes the schema, indexes existing notes, and watches `/vault` for Markdown changes. PostgreSQL and Ollama are reached through `host.docker.internal`; Compose adds the host gateway mapping for Linux.
+Compose builds one `cerebro:latest` image and runs it alongside a `postgres:16-alpine` container. The Cerebro container starts only after PostgreSQL is healthy, then starts the API and Telegram polling. The API initializes the schema, indexes existing notes, and watches `/vault` for Markdown changes. PostgreSQL is reached internally at `postgres:5432`; Ollama remains external and is reached through `host.docker.internal` by default.
 
 Useful commands:
 
@@ -19,5 +19,7 @@ curl http://localhost:8000/health
 curl 'http://localhost:8000/search?q=your%20topic'
 docker compose down
 ```
+
+`docker compose down` preserves the database volume. To remove the stored PostgreSQL data as well, explicitly run `docker compose down -v`.
 
 The vault is mounted read-only. PostgreSQL stores note metadata, section content and vectors, generated questions, Telegram users, answers, session overviews, and review history. See [README.md](README.md) for the schema and review behavior.

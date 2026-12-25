@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 def setup_logging(
-    log_level: str = "INFO",
+    log_level: str | None = None,
     log_file: str | None = None,
     in_docker: bool | None = None,
 ) -> logging.Logger:
@@ -37,6 +37,9 @@ def setup_logging(
     if in_docker is None:
         in_docker = os.getenv("DOCKER_CONTAINER") == "true" or os.path.exists("/.dockerenv")
 
+    # Respect LOG_LEVEL from the environment when callers do not override it.
+    log_level = log_level or os.getenv("LOG_LEVEL", "INFO")
+
     # Parse log level
     level = getattr(logging, log_level.upper(), logging.INFO)
 
@@ -54,7 +57,8 @@ def setup_logging(
     )
 
     # Console handler (always present)
-    console_handler = logging.StreamHandler(sys.stdout)
+    console_stream = sys.stderr if os.getenv("CEREBRO_MCP_STDIO") == "1" else sys.stdout
+    console_handler = logging.StreamHandler(console_stream)
     console_handler.setLevel(level)
     console_handler.setFormatter(formatter)
     root_logger.addHandler(console_handler)

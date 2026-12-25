@@ -67,9 +67,18 @@ class llm_config(AppBaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     ollama_chat_model: str = "gemma4"
     embedding_model: str = "nomic-embed-text"
+    embedding_provider: str = "ollama"
+    mlx_embedding_model_path: str = "/Users/raj/AI/models/embeddings/qwen3-embedding-0.6b-8bit"
+    mlx_embedding_batch_size: int = 32
+    mlx_embedding_max_length: int = 512
     gemini_api_key: str = ""
-    gemini_chat_model: str = "gemini-2.5-flash"
+    gemini_chat_model: str = "gemini-3.8-flash"
+    gemini_embedding_model: str = "gemini-embedding-001"
     llm_provider: str = "ollama"
+    mlx_llm_model_path: str = "/Users/raj/AI/models/llm/gemma-4-e2b"
+    mlx_llm_max_tokens: int = 768
+    mlx_llm_temperature: float = 0.2
+    mlx_llm_top_p: float = 0.95
 
 class Obsidian_http_config(AppBaseSettings):
     """Configuration for the Obsidian HTTP/MCP-compatible server."""
@@ -78,6 +87,13 @@ class Obsidian_http_config(AppBaseSettings):
     obsidian_http_url: str = "https://localhost:27124"
     obsidian_http_token: str = ""
     obsidian_http_verify_tls: bool = False
+
+class mcp_config(AppBaseSettings):
+    """Configuration for Cerebro's MCP server and local stdio bridge."""
+
+    mcp_auth_token: str = ""
+    mcp_http_path: str = "/mcp"
+    mcp_http_url: str = "http://127.0.0.1:8000/mcp"
 
 class postgres_config(AppBaseSettings):
     """Configuration for the PostgreSQL database."""
@@ -106,6 +122,7 @@ class CerebroConfig(AppBaseSettings):
     schedule_file: str = "cerebro_schedule.json"
     review_log_dir: str = "cerebro_reviews"
     review_intervals: list[int] = Field(default_factory=lambda: [1, 3, 7, 14, 30, 60, 120])
+    review_stage_retention_days: int = 140
 
     @field_validator("mcp_args", mode="after")
     @classmethod
@@ -142,5 +159,6 @@ class AppSettings:
         self.telegram = telegram_config()
         self.llm = llm_config()
         self.obsidian_http = Obsidian_http_config()
+        self.mcp = mcp_config()
         self.postgres = postgres_config()
         self.cerebro = CerebroConfig()

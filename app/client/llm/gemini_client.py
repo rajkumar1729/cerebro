@@ -12,10 +12,13 @@ You are an expert Spaced Repetition (SR) educator and evaluation specialist.
 Your task is to generate active-recall evaluation questions based on the provided learning content.
 
 Guidelines for Question Generation:
-1. **Focus on Conceptual Understanding**: Avoid superficial memorization or verbatim recall. Formulate questions that probe "why", "how", underlying mechanisms, and core trade-offs.
-2. **Promote Deep Mastery**: Challenge the learner to explain key concepts, compare alternatives, analyze edge cases, or apply principles to practical scenarios.
-3. **Clear & Concise**: Keep each question focused on a single mental model or core concept so it can be cleanly answered and evaluated in spaced repetition reviews.
-4. **Self-Contained**: Ensure questions are clear and context-complete without needing external references outside the material.
+1. **Adaptive Question Count**: Decide the number of questions based on the section's length, complexity, number of distinct concepts, and prior weak areas. Draft enough questions to cover the important material without repetition. Include at least one MCQ, one MSQ, and one SEQ; do not add questions merely to reach a target count.
+2. **Focus on Conceptual Understanding**: Avoid superficial memorization or verbatim recall. Formulate questions that probe "why", "how", underlying mechanisms, and core trade-offs.
+3. **Promote Deep Mastery**: Challenge the learner to explain key concepts, compare alternatives, analyze edge cases, or apply principles to practical scenarios.
+4. **Clear & Concise**: Keep each question focused on a single mental model or core concept so it can be cleanly answered and evaluated in spaced repetition reviews.
+5. **Self-Contained**: Ensure questions are clear and context-complete without needing external references outside the material.
+6. **Section-Bound Relevance**: Use only the supplied section heading and section context as the source of truth. Do not introduce concepts from the note title or from any other context outside the section.
+7. **Prior Weak Areas**: Use prior weak areas only to emphasize or revisit concepts that appear in the supplied section context. Never add a weak-area concept that is absent from that section.
 
 Return strict JSON with this schema:
 {"mcq":[{"type":"mcq","question":"...","options":["..."],"answer":"...","explanation":"..."}],
@@ -42,6 +45,9 @@ You are an expert in Speech Recognition and Natural Language Processing. Your ta
 
 from app.model.question import MCQ, MSQ, SEQ, QuestionList
 from app.client.llm.ollama_chat import AnswerEvaluation
+from app.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 
 class ValidateAnswerResponse(BaseModel):
@@ -51,22 +57,38 @@ class ValidateAnswerResponse(BaseModel):
 
 class GeminiAIClient:
     def __init__(self):
+        if not settings.llm.gemini_api_key:
+            raise RuntimeError("GEMINI_API_KEY is empty")
         self.client = genai.Client(api_key=settings.llm.gemini_api_key)
         self.model = settings.llm.gemini_chat_model
+        logger.info(
+            "Gemini client initialized | model=%s | api_key_configured=%s",
+            self.model, bool(settings.llm.gemini_api_key),
+        )
 
     def generate_question(self, contents: str) -> QuestionList:
-        response = self.client.models.generate_content(
-            model=self.model,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=GENERATE_QUESTION_PROMPT,
-                response_mime_type="application/json",
-                response_schema=QuestionList,
-            ),
-        )
-        if isinstance(response.parsed, QuestionList):
-            return response.parsed
-        return QuestionList.model_validate_json(response.text)
+        logger.info("Gemini question request started | model=%s | prompt_chars=%s", self.model, len(contents))
+        try:
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=GENERATE_QUESTION_PROMPT,
+                    response_mime_type="application/json",
+                    response_schema=QuestionList,
+                ),
+            )
+            if isinstance(response.parsed, QuestionList):
+                result = response.parsed
+            else:
+                response_text = response.text or ""
+                logger.debug("Gemini raw question response | chars=%s | preview=%s", len(response_text), response_text[:300])
+                result = QuestionList.model_validate_json(response_text)
+            logger.info("Gemini question request succeeded | model=%s | question_count=%s", self.model, len(result.questions))
+            return result
+        except Exception:
+            logger.exception("Gemini question request failed | model=%s | prompt_chars=%s", self.model, len(contents))
+            raise
 
     def evaluate_answer(self, question: str, reference_answer: str, user_answer: str) -> AnswerEvaluation:
         prompt = ("Evaluate conceptual correctness, completeness, and relevance. Accept valid paraphrases. "

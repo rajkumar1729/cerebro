@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import os
+import re
 from zoneinfo import ZoneInfo
 from typing import Any
 
@@ -17,6 +18,7 @@ from app.client.db.pg_client import PostgreSQLClient
 from app.config import telegram_config
 from app.logging_config import setup_logging
 from app.repository.note_repository import NoteRepository
+from app.service.obsidian_service import ObsidianService
 from app.service.review_service import ReviewService
 
 logger = setup_logging()
@@ -37,6 +39,7 @@ class TelegramClient:
         else:
             self.review_service = review_service
         self.sessions: dict[int, dict[str, Any]] = {}
+        self._refresh_lock = asyncio.Lock()
         self.app: Application = ApplicationBuilder().token(self.config.telegram_bot_token).post_init(self._post_init).build()
         self._register_handlers()
         self._register_jobs()
@@ -44,6 +47,7 @@ class TelegramClient:
     def _register_handlers(self) -> None:
         self.app.add_handler(CommandHandler("start", self.start))
         self.app.add_handler(CommandHandler("topics", self.topics))
+        self.app.add_handler(CommandHandler("refresh", self.refresh))
         self.app.add_handler(CommandHandler("help", self.help_command))
         self.app.add_handler(CallbackQueryHandler(self.handle_topic, pattern=r"^topic_\d+$"))
         self.app.add_handler(CallbackQueryHandler(self.handle_pick, pattern=r"^pick_\d+$"))
@@ -63,11 +67,23 @@ class TelegramClient:
         except ValueError:
             reminder_time = datetime.time(hour=9, minute=0, tzinfo=TIMEZONE)
         self.app.job_queue.run_daily(self._morning_task, time=reminder_time, name="daily_due_review")
+        self.app.job_queue.run_daily(
+            self._daily_generation_task,
+            time=datetime.time(hour=0, minute=0, tzinfo=TIMEZONE),
+            name="daily_question_generation",
+        )
+
+    async def _daily_generation_task(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        try:
+            await asyncio.to_thread(self.review_service.prepare_daily_stage)
+        except Exception:
+            logger.exception("Midnight daily review generation failed")
 
     async def _post_init(self, application: Application) -> None:
         await application.bot.set_my_commands([
             BotCommand("start", "Start Cerebro"),
             BotCommand("topics", "Review due sections"),
+            BotCommand("refresh", "Sync notes and draft questions"),
             BotCommand("help", "How reviews work"),
         ])
 
@@ -108,17 +124,91 @@ class TelegramClient:
         if not self._authorized(update):
             await update.effective_message.reply_text("This bot is not enabled for your account.")
             return
-        due = await asyncio.to_thread(self.review_service.get_due_reviews_for_today)
-        if not due:
+        progress = await asyncio.to_thread(self.review_service.get_daily_progress_for_today)
+        if progress["stage"] and progress["stage"].get("status") == "failed":
+            await update.effective_message.reply_text(
+                "Today's review generation failed. Please try again later or inspect /review/today/status."
+            )
+            return
+        sections = progress["sections"]
+        due = [row for row in sections if not row.get("completed_today")]
+        completed = [row for row in sections if row.get("completed_today")]
+        if not due and not completed:
             await update.effective_message.reply_text("Nothing is due today. Nice work.")
             return
-        keyboard = [[InlineKeyboardButton(
-            f"{row['note_title']} · {row['heading']}", callback_data=f"topic_{row['section_id']}"
-        )] for row in due]
-        await update.effective_message.reply_text("Choose a due section:", reply_markup=InlineKeyboardMarkup(keyboard))
+        complete_count = len(completed)
+        if due:
+            message = (
+                "TODAY'S REVIEW\n"
+                f"{complete_count} of {len(sections)} sections complete · {len(due)} remaining"
+            )
+        else:
+            message = "TODAY'S REVIEW\nAll due sections are complete for today."
+        keyboard = []
+        for row in due:
+            label = row["heading"]
+            remaining = row.get("remaining_count", 0)
+            if remaining:
+                label += f" · {remaining} questions left"
+            keyboard.append([InlineKeyboardButton(
+                self._truncate_button_label(label),
+                callback_data=f"topic_{row['section_id']}",
+            )])
+        if keyboard:
+            message += "\n\nChoose a section to begin:"
+        await update.effective_message.reply_text(
+            message, reply_markup=InlineKeyboardMarkup(keyboard) if keyboard else None,
+        )
+
+    async def refresh(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Synchronize the complete vault and prepare today's question draft."""
+        if not self._authorized(update):
+            await update.effective_message.reply_text("This bot is not enabled for your account.")
+            return
+
+        if self._refresh_lock.locked():
+            await update.effective_message.reply_text("A refresh is already in progress. Please try /topics shortly.")
+            return
+
+        await update.effective_message.reply_text(
+            "Refreshing your notes and preparing today’s questions…"
+        )
+        async with self._refresh_lock:
+            try:
+                indexed = await asyncio.to_thread(self._refresh_notes_and_questions)
+            except Exception as exc:
+                logger.exception("Telegram refresh failed")
+                await update.effective_message.reply_text(
+                    f"Refresh failed: {exc}\n\nYour existing notes and review data were not deleted."
+                )
+                return
+
+        stage = indexed["stage"]
+        status = stage.get("status", "unknown") if stage else "unknown"
+        total_sections = stage.get("total_sections", 0) if stage else 0
+        await update.effective_message.reply_text(
+            f"Refresh complete. Indexed/updated {indexed['indexed']} note(s).\n"
+            f"Today’s question draft: {total_sections} section(s) ({status}).\n\n"
+            "Use /topics to start reviewing."
+        )
+
+    def _refresh_notes_and_questions(self) -> dict[str, Any]:
+        """Run a full vault reconciliation, then draft today's review questions."""
+        vault_service = ObsidianService(note_repo=self.review_service.note_repo)
+        indexed = vault_service.sync_vault()
+        stage = self.review_service.prepare_daily_stage()
+        return {"indexed": indexed, "stage": stage}
 
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await update.effective_message.reply_text("MCQ/MSQ use buttons. Short answers accept text or voice. Every answer is evaluated and saved; weak sections return tomorrow.")
+        await update.effective_message.reply_text(
+            "Commands:\n"
+            "/start — register and show due topics\n"
+            "/topics — show today’s pending revisions\n"
+            "/refresh — scan all notes, update the database, and draft questions\n"
+            "/help — show this help\n\n"
+            "MCQ/MSQ use buttons. Short answers accept text or voice. "
+            "Every answer is evaluated and saved; weak sections return tomorrow."
+        )
 
     async def handle_topic(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -134,8 +224,15 @@ class TelegramClient:
             logger.exception("Could not create review session for section %s", section_id)
             await query.edit_message_text(f"Could not prepare this review: {exc}")
             return
+        answered_ids = created.get("answered_ids", set())
+        next_index = next(
+            (index for index, question in enumerate(created["questions"])
+             if question.get("question_id") not in answered_ids),
+            len(created["questions"]),
+        )
         self.sessions[update.effective_user.id] = {
-            **created, "index": 0, "answers": [], "selected": set(), "waiting_for": None,
+            **created, "index": next_index, "answers": created.get("answers", []),
+            "selected": set(), "waiting_for": None,
         }
         await self._render(query, update.effective_user.id, edit=True)
 
@@ -146,25 +243,124 @@ class TelegramClient:
             await self._finish(target, user_id, edit)
             return
         q = session["questions"][idx]
-        body = f"{session['section']['note_title']} · {session['section']['heading']}\nQuestion {idx + 1}/{len(session['questions'])}\n\n{q['question']}"
-        keyboard: list[list[InlineKeyboardButton]] = []
-        if q["type"] in ("mcq", "msq"):
-            selected = session["selected"]
-            for n, option in enumerate(q["options"]):
-                marker = "☑" if n in selected else "□"
-                keyboard.append([InlineKeyboardButton(f"{marker} {option}", callback_data=f"pick_{n}")])
-            keyboard.append([InlineKeyboardButton("Submit", callback_data="submit")])
+        question_type = q["type"]
+        if question_type == "mcq":
+            instruction = "Choose one option, then check your answer."
+            type_label = "Single choice"
+        elif question_type == "msq":
+            instruction = "Select all that apply, then check your answer."
+            type_label = "Multiple select"
         else:
-            keyboard.extend([[
-                InlineKeyboardButton("Answer by text", callback_data="mode_text"),
-                InlineKeyboardButton("Answer by voice", callback_data="mode_voice"),
-            ]])
+            instruction = "Answer in your own words."
+            type_label = "Short answer"
+
+        body = (
+            "TODAY'S REVIEW\n"
+            f"{session['section']['heading']}\n"
+            f"Question {idx + 1} of {len(session['questions'])} · {type_label}\n\n"
+            f"{q['question']}"
+        )
+        keyboard: list[list[InlineKeyboardButton]] = []
+        if question_type in ("mcq", "msq"):
+            selected = session["selected"]
+            labels = [
+                self._option_button_label(n, option, n in selected)
+                for n, option in enumerate(q["options"])
+            ]
+            if any(truncated for _, truncated in labels):
+                body += "\n\nOptions:\n" + "\n".join(
+                    f"{self._option_label(n)}. {option}"
+                    for n, option in enumerate(q["options"])
+                )
+            selected_labels = ", ".join(
+                self._option_label(n) for n in sorted(selected)
+            ) or "none"
+            body += f"\n\n{instruction}\nSelected: {selected_labels}"
+
+            for n, (label, _) in enumerate(labels):
+                keyboard.append([InlineKeyboardButton(label, callback_data=f"pick_{n}")])
+            keyboard.append([InlineKeyboardButton(
+                f"Check answer · {len(selected)} selected",
+                callback_data="submit",
+            )])
+        else:
+            body += f"\n\n{instruction}"
+            keyboard.append([
+                InlineKeyboardButton("Type an answer", callback_data="mode_text"),
+                InlineKeyboardButton("Send a voice answer", callback_data="mode_voice"),
+            ])
         markup = InlineKeyboardMarkup(keyboard)
         if edit and hasattr(target, "edit_message_text"):
             await target.edit_message_text(body, reply_markup=markup)
         else:
             message = target.message if hasattr(target, "message") else target
             await message.reply_text(body, reply_markup=markup)
+
+    @staticmethod
+    def _option_label(index: int) -> str:
+        return chr(ord("A") + index) if index < 26 else f"Option {index + 1}"
+
+    @classmethod
+    def _option_button_label(cls, index: int, option: str, selected: bool) -> tuple[str, bool]:
+        prefix = f"[x] " if selected else "[ ] "
+        label = f"{prefix}{cls._option_label(index)}. {option}"
+        if len(label) <= 64:
+            return label, False
+        return f"{label[:61]}...", True
+
+    @staticmethod
+    def _truncate_button_label(label: str) -> str:
+        return label if len(label) <= 64 else f"{label[:61]}..."
+
+    @staticmethod
+    def _format_markdown_text(text: str) -> str:
+        lines = []
+        in_code_block = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_code_block = not in_code_block
+                continue
+            if in_code_block:
+                lines.append(f"    {line.strip()}")
+                continue
+            if not stripped:
+                lines.append("")
+                continue
+            if re.fullmatch(r"(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})", stripped):
+                lines.append("")
+                continue
+
+            heading = re.match(r"^\s{0,3}#{1,6}\s+(.*)$", line)
+            if heading:
+                line = heading.group(1)
+            else:
+                bullet = re.match(r"^(\s*)[*+-]\s+(.*)$", line)
+                numbered = re.match(r"^(\s*\d+[.)])\s+(.*)$", line)
+                if bullet:
+                    line = f"{bullet.group(1)}• {bullet.group(2)}"
+                elif numbered:
+                    line = f"{numbered.group(1)} {numbered.group(2)}"
+                else:
+                    line = re.sub(r"^\s{0,3}>\s?", "│ ", line)
+
+            line = re.sub(r"`([^`\n]+)`", r"\1", line)
+            line = re.sub(
+                r"\*\*(.+?)\*\*|__(.+?)__",
+                lambda match: match.group(1) or match.group(2),
+                line,
+            )
+            line = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", line)
+            line = re.sub(r"(?<![\w])_([^_\n]+)_(?![\w])", r"\1", line)
+            line = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", line)
+            lines.append(line.rstrip())
+
+        formatted = []
+        for line in lines:
+            if not line and (not formatted or not formatted[-1]):
+                continue
+            formatted.append(line)
+        return "\n".join(formatted).strip()
 
     async def handle_pick(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -189,12 +385,14 @@ class TelegramClient:
         session = self.sessions.get(update.effective_user.id)
         if not session:
             await query.answer("Session expired. Use /topics.")
+            await query.edit_message_text("Session expired. Use /topics.")
             return
         q = session["questions"][session["index"]]
         selected = session["selected"]
         if not selected:
             await query.answer("Select at least one option first.", show_alert=True)
             return
+        await query.answer()
         selected_text = [q["options"][i] for i in sorted(selected)]
         expected = q["answer"] if isinstance(q["answer"], list) else [q["answer"]]
         correct = set(selected_text) == set(expected)
@@ -257,7 +455,14 @@ class TelegramClient:
         session["waiting_for"] = None
         session["selected"] = set()
         message = target.message if hasattr(target, "message") else target
-        await message.reply_text(("✅ Satisfied" if result["satisfied"] else "↩ Review tomorrow") + f"\n{result.get('feedback', '')}\n\nPress Next when ready.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Next", callback_data="next")]]))
+        outcome = "Good answer" if result["satisfied"] else "Keep practicing"
+        feedback = self._format_markdown_text(result.get("feedback", ""))
+        await message.reply_text(
+            f"{outcome}\n{feedback}\n\nContinue when ready.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("Next question", callback_data="next")
+            ]]),
+        )
 
     async def handle_next(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -282,7 +487,8 @@ class TelegramClient:
             message = f"Session answers are saved, but final scheduling failed: {exc}"
         else:
             schedule = "advanced to the next interval" if result["satisfied"] else "scheduled for tomorrow"
-            message = f"Review complete · {schedule}\n\n{result['overview']}"
+            overview = self._format_markdown_text(result["overview"])
+            message = f"Review complete · {schedule}\n\n{overview}"
         self.sessions.pop(user_id, None)
         if edit and hasattr(target, "edit_message_text"):
             await target.edit_message_text(message)
